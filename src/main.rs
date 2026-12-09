@@ -52,15 +52,16 @@ enum PageHeaderError {
     InvalidPageType,
 }
 
+#[repr(C)]
 struct PageHeader {
     magic: [u8; 3],         // 3bytes
     page_type: PageType,    // 1bytes
     next_page: PageId,      // 4bytes
     previous_page: PageId,  // 4bytes
+    leftmost_child: PageId, // 4bytes
     slot_count: u16,        // 2bytes
     free_start: u16,        // 2bytes
     free_end: u16,          // 2bytes
-    leftmost_child: PageId, // 4bytes
     _reserved: [u8; 2],     // 2bytes reserved
 }
 
