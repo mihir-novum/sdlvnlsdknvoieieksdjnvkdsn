@@ -8,14 +8,15 @@ const PAGE_SIZE: usize = 128;
 const NULL_PAGE_ID: u32 = u32::MAX;
 const PAGE_HEADER_SIZE: usize = 24;
 const SLOT_SIZE: usize = 8;
+const SCRATCH_SIZE: usize = PAGE_SIZE * 2;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(align(64))]
-struct RawPage([u8; PAGE_SIZE]);
+struct RawPage<const CAP: usize = PAGE_SIZE>([u8; CAP]);
 
-impl RawPage {
+impl<const CAP: usize> RawPage<CAP> {
     fn new() -> Self {
-        Self([0u8; PAGE_SIZE])
+        Self([0u8; CAP])
     }
 }
 
@@ -64,6 +65,10 @@ struct PageHeader {
 
 impl PageHeader {
     fn new(page_type: PageType) -> Self {
+        Self::with_capacity(page_type, PAGE_SIZE)
+    }
+
+    fn with_capacity(page_type: PageType, cap: usize) -> Self {
         Self {
             magic: *b"BTP",
             page_type,
@@ -71,13 +76,13 @@ impl PageHeader {
             previous_page: NULL_PAGE_ID,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
-            free_end: PAGE_SIZE as u16,
+            free_end: cap as u16,
             leftmost_child: NULL_PAGE_ID,
             _reserved: [0u8; 2],
         }
     }
 
-    fn write(&self, buf: &mut RawPage) {
+    fn write<const CAP: usize>(&self, buf: &mut RawPage<CAP>) {
         buf.0[0..3].copy_from_slice(&self.magic);
         buf.0[3] = self.page_type as u8;
         buf.0[4..8].copy_from_slice(&self.next_page.to_le_bytes());
@@ -89,7 +94,7 @@ impl PageHeader {
         buf.0[22..24].copy_from_slice(&self._reserved);
     }
 
-    fn read(buf: &RawPage) -> Result<Self, PageHeaderError> {
+    fn read<const CAP: usize>(buf: &RawPage<CAP>) -> Result<Self, PageHeaderError> {
         let magic: [u8; 3] = buf.0[0..3]
             .try_into()
             .map_err(|_| PageHeaderError::FailedToReadHeader)?;
@@ -143,7 +148,7 @@ impl PageHeader {
         })
     }
 
-    fn set_page_type(buf: &mut RawPage, page_type: PageType) {
+    fn set_page_type<const CAP: usize>(buf: &mut RawPage<CAP>, page_type: PageType) {
         buf.0[3] = page_type as u8;
     }
 }
@@ -266,9 +271,9 @@ impl LeafSlot {
     }
 }
 
-struct LeafPage<P>(P);
+struct LeafPage<P, const CAP: usize = PAGE_SIZE>(P);
 
-impl<'a> LeafPage<&'a RawPage> {
+impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
     fn into_val(self, key: &[u8]) -> Option<&'a [u8]> {
         let idx = self.binary_search(key).ok()?;
         let slot = self.read_slot(idx);
@@ -278,7 +283,7 @@ impl<'a> LeafPage<&'a RawPage> {
     }
 }
 
-impl<P: Deref<Target = RawPage>> LeafPage<P> {
+impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
         let header = PageHeader::read(&*raw)?;
         if header.page_type != PageType::Leaf {
@@ -289,11 +294,11 @@ impl<P: Deref<Target = RawPage>> LeafPage<P> {
     }
 
     #[inline]
-    fn raw(&self) -> &RawPage {
+    fn raw(&self) -> &RawPage<CAP> {
         &self.0
     }
 
-    fn bytes(&self) -> &[u8; PAGE_SIZE] {
+    fn bytes(&self) -> &[u8; CAP] {
         &self.0.0
     }
 
@@ -349,14 +354,14 @@ impl<P: Deref<Target = RawPage>> LeafPage<P> {
     }
 }
 
-impl<P: DerefMut<Target = RawPage>> LeafPage<P> {
+impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     #[inline]
-    fn raw_mut(&mut self) -> &mut RawPage {
+    fn raw_mut(&mut self) -> &mut RawPage<CAP> {
         &mut self.0
     }
 
     #[inline]
-    fn bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+    fn bytes_mut(&mut self) -> &mut [u8; CAP] {
         &mut self.0.0
     }
 
@@ -487,7 +492,7 @@ impl<P: DerefMut<Target = RawPage>> LeafPage<P> {
         let slot_count = header.slot_count as usize;
         let old_bytes = self.bytes();
 
-        let mut scratch = RawPage::new();
+        let mut scratch: RawPage<PAGE_SIZE> = RawPage::new();
         let mut write_end = PAGE_SIZE;
 
         for i in 0..slot_count {
@@ -541,9 +546,9 @@ impl InternalSlot {
     }
 }
 
-struct InternalPage<P>(P);
+struct InternalPage<P, const CAP: usize = PAGE_SIZE>(P);
 
-impl<P: Deref<Target = RawPage>> InternalPage<P> {
+impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
         let header = PageHeader::read(&*raw)?;
         if header.page_type != PageType::Internal {
@@ -554,11 +559,11 @@ impl<P: Deref<Target = RawPage>> InternalPage<P> {
     }
 
     #[inline]
-    fn raw(&self) -> &RawPage {
+    fn raw(&self) -> &RawPage<CAP> {
         &self.0
     }
 
-    fn bytes(&self) -> &[u8; PAGE_SIZE] {
+    fn bytes(&self) -> &[u8; CAP] {
         &self.0.0
     }
 
@@ -619,14 +624,14 @@ impl<P: Deref<Target = RawPage>> InternalPage<P> {
     }
 }
 
-impl<P: DerefMut<Target = RawPage>> InternalPage<P> {
+impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     #[inline]
-    fn raw_mut(&mut self) -> &mut RawPage {
+    fn raw_mut(&mut self) -> &mut RawPage<CAP> {
         &mut self.0
     }
 
     #[inline]
-    fn bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+    fn bytes_mut(&mut self) -> &mut [u8; CAP] {
         &mut self.0.0
     }
 
@@ -689,12 +694,12 @@ enum PageError {
     PageFull,
 }
 
-enum Page<P> {
-    Leaf(LeafPage<P>),
-    Internal(InternalPage<P>),
+enum Page<P, const CAP: usize = PAGE_SIZE> {
+    Leaf(LeafPage<P, CAP>),
+    Internal(InternalPage<P, CAP>),
 }
 
-impl<P: Deref<Target = RawPage>> Page<P> {
+impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> Page<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
         let header = PageHeader::read(&*raw)?;
         match header.page_type {
@@ -919,7 +924,7 @@ fn main() {
     let mut tree = BTree::new();
     let mut btmap: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    for i in 0usize..20_000_00 {
+    for i in 0usize..20_000 {
         let key = i.to_be_bytes();
         let value = i.to_be_bytes();
 
