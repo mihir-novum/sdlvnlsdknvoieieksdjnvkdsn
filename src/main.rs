@@ -710,6 +710,33 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> Page<P, CAP> {
     }
 }
 
+struct StackKey {
+    buf: [u8; PAGE_SIZE],
+    len: u16,
+}
+
+impl StackKey {
+    fn from_slice(key: &[u8]) -> Self {
+        let mut buf = [0u8; PAGE_SIZE];
+        buf[..key.len()].copy_from_slice(key);
+        Self {
+            buf,
+            len: key.len() as u16,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+impl Deref for StackKey {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.buf[..self.len as usize]
+    }
+}
+
 struct BTree {
     arena: PageArena,
     root: PageId,
@@ -779,45 +806,58 @@ impl BTree {
         }
     }
 
-    fn split_leaf(&mut self, left_id: PageId, new_key: &[u8], new_val: &[u8]) -> (Vec<u8>, PageId) {
-        let (entries, old_prev, old_next) = {
-            let leaf = LeafPage::open(self.arena.get(left_id)).unwrap();
-            let header = leaf.header();
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = (0..leaf.slot_count())
-                .map(|i| (leaf.key_at(i).to_vec(), leaf.key_at(i).to_vec()))
-                .collect();
+    fn split_leaf(
+        &mut self,
+        left_id: PageId,
+        new_key: &[u8],
+        new_val: &[u8],
+    ) -> (StackKey, PageId) {
+        let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
+        PageHeader::with_capacity(PageType::Leaf, SCRATCH_SIZE).write(&mut scratch_raw);
+        let mut scratch = LeafPage::open(&mut scratch_raw).unwrap();
 
-            match leaf.binary_search(new_key) {
-                Ok(idx) => entries[idx].1 = new_val.to_vec(),
-                Err(idx) => entries.insert(idx, (new_key.to_vec(), new_val.to_vec())),
+        let (old_prev, old_next) = {
+            let left = LeafPage::open(self.arena.get(left_id)).unwrap();
+            let hdr = left.header();
+            for i in 0..left.slot_count() {
+                scratch
+                    .insert(left.key_at(i), left.val_at(i))
+                    .expect("scratch page always fits");
             }
-            (entries, header.previous_page, header.next_page)
+            (hdr.previous_page, hdr.next_page)
         };
+        scratch
+            .insert(new_key, new_val)
+            .expect("scratch page always fits");
 
-        let total_bytes: usize = entries
-            .iter()
-            .map(|(k, v)| SLOT_SIZE + k.len() + v.len())
+        let count = scratch.slot_count();
+        let total_bytes: usize = (0..count)
+            .map(|i| {
+                let s = scratch.read_slot(i);
+                SLOT_SIZE + s.key_len as usize + s.val_len as usize
+            })
             .sum();
         let half = total_bytes / 2;
         let mut left_bytes = 0;
         let mut mid = 1;
-        for (i, (k, v)) in entries.iter().enumerate() {
-            let sz = SLOT_SIZE + k.len() + v.len();
+        for i in 0..count {
+            let s = scratch.read_slot(i);
+            let sz = SLOT_SIZE + s.key_len as usize + s.val_len as usize;
             if i >= 1 && left_bytes + sz > half {
                 mid = i;
                 break;
             }
             left_bytes += sz;
             mid = i + 1;
-            if mid >= entries.len() - 1 {
-                mid = entries.len() - 1;
+            if mid >= count - 1 {
+                mid = count - 1;
                 break;
             }
         }
 
-        let right_id = self.arena.alloc(PageType::Leaf);
-        let sep_key = entries[mid].0.clone(); // COPY UP!
+        let sep_key = StackKey::from_slice(scratch.key_at(mid));
 
+        let right_id = self.arena.alloc(PageType::Leaf);
         {
             let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
 
@@ -834,13 +874,16 @@ impl BTree {
             right_hdr.write(right_raw);
 
             let mut left = LeafPage::open(left_raw).unwrap();
-            for (k, v) in &entries[..mid] {
-                left.insert(k, v).expect("left half must fit");
+            for i in 0..mid {
+                left.insert(scratch.key_at(i), scratch.val_at(i))
+                    .expect("left half must fit");
             }
 
             let mut right = LeafPage::open(right_raw).unwrap();
-            for (k, v) in &entries[mid..] {
-                right.insert(k, v).expect("right half must fit");
+            for i in mid..count {
+                right
+                    .insert(scratch.key_at(i), scratch.val_at(i))
+                    .expect("right half must fit");
             }
         }
 
@@ -859,26 +902,37 @@ impl BTree {
         left_id: PageId,
         sep_key: &[u8],
         right_child: PageId,
-    ) -> (Vec<u8>, PageId) {
-        let (entries, old_leftmost) = {
-            let internal = InternalPage::open(self.arena.get(left_id)).unwrap();
-            let old_leftmost = internal.leftmost_child();
-            let mut entries: Vec<(Vec<u8>, PageId)> = (0..internal.slot_count())
-                .map(|i| (internal.key_at(i).to_vec(), internal.child_at(i)))
-                .collect();
+    ) -> (StackKey, PageId) {
+        let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
+        PageHeader::with_capacity(PageType::Internal, SCRATCH_SIZE).write(&mut scratch_raw);
+        let mut scratch = InternalPage::open(&mut scratch_raw).unwrap();
 
-            let idx = internal.binary_search(sep_key).unwrap_err();
-            entries.insert(idx, (sep_key.to_vec(), right_child));
-            (entries, old_leftmost)
+        let old_leftmost = {
+            let left = InternalPage::open(self.arena.get(left_id)).unwrap();
+            for i in 0..left.slot_count() {
+                scratch
+                    .insert(left.key_at(i), left.child_at(i))
+                    .expect("scratch internal page always fits");
+            }
+            left.leftmost_child()
         };
+        scratch
+            .insert(sep_key, right_child)
+            .expect("scratch internal page always fits");
 
-        let total_bytes: usize = entries.iter().map(|(k, _)| SLOT_SIZE + k.len()).sum();
+        let count = scratch.slot_count();
+        debug_assert!(count >= 2);
+
+        let total_bytes: usize = (0..count)
+            .map(|i| SLOT_SIZE + scratch.read_slot(i).key_len as usize)
+            .sum();
         let half = total_bytes / 2;
-        let max_mid = entries.len().saturating_sub(2).max(1);
+        let max_mid = count.saturating_sub(2).max(1);
+
         let mut left_bytes = 0;
         let mut mid = 1;
-        for (i, (k, _)) in entries.iter().enumerate() {
-            let sz = SLOT_SIZE + k.len();
+        for i in 0..count {
+            let sz = SLOT_SIZE + scratch.read_slot(i).key_len as usize;
             if i >= 1 && left_bytes + sz > half {
                 mid = i;
                 break;
@@ -891,10 +945,10 @@ impl BTree {
             }
         }
 
-        let right_id = self.arena.alloc(PageType::Internal);
-        let promoted_key = entries[mid].0.clone();
-        let right_leftmost = entries[mid].1;
+        let promoted_key = StackKey::from_slice(scratch.key_at(mid));
+        let right_leftmost = scratch.child_at(mid);
 
+        let right_id = self.arena.alloc(PageType::Internal);
         {
             let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
 
@@ -905,14 +959,17 @@ impl BTree {
             left_hdr.write(left_raw);
 
             let mut left = InternalPage::open(left_raw).unwrap();
-            for (k, c) in &entries[..mid] {
-                left.insert(k, *c).expect("left internal half must fit");
+            for i in 0..mid {
+                left.insert(scratch.key_at(i), scratch.child_at(i))
+                    .expect("left internal half must fit");
             }
 
             let mut right = InternalPage::open(right_raw).unwrap();
             right.set_leftmost_child(right_leftmost);
-            for (k, c) in &entries[mid + 1..] {
-                right.insert(k, *c).expect("right internal half must fit");
+            for i in (mid + 1)..count {
+                right
+                    .insert(scratch.key_at(i), scratch.child_at(i))
+                    .expect("right internal half must fit");
             }
         }
 
