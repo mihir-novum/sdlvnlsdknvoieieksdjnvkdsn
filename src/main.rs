@@ -267,6 +267,16 @@ impl LeafSlot {
 
 struct LeafPage<P>(P);
 
+impl<'a> LeafPage<&'a RawPage> {
+    fn into_val(self, key: &[u8]) -> Option<&'a [u8]> {
+        let idx = self.binary_search(key).ok()?;
+        let slot = self.read_slot(idx);
+        let start = slot.offset as usize + slot.key_len as usize;
+        let end = start + slot.val_len as usize;
+        Some(&(self.0).0[start..end])
+    }
+}
+
 impl<P: Deref<Target = RawPage>> LeafPage<P> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
         let header = PageHeader::read(&*raw)?;
@@ -694,15 +704,35 @@ impl<P: Deref<Target = RawPage>> Page<P> {
     }
 }
 
-fn main() {
-    let mut arena = PageArena::new();
-    arena.alloc(PageType::Leaf);
-    arena.alloc(PageType::Leaf);
-    let id = arena.alloc(PageType::Leaf);
-    arena.alloc(PageType::Leaf);
-    arena.free(id);
+struct BTree {
+    arena: PageArena,
+    root: PageId,
+}
 
-    println!("{:?}", arena.pages);
-    println!("{SLOT_SIZE}");
-    println!("{PAGE_HEADER_SIZE}")
+impl BTree {
+    fn new() -> Self {
+        let mut arena = PageArena::new();
+        let root = arena.alloc(PageType::Leaf);
+
+        Self { arena, root }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        let mut curr = self.root;
+
+        loop {
+            match Page::open(self.arena.get(curr)).unwrap() {
+                Page::Leaf(leaf) => return leaf.into_val(key),
+                Page::Internal(internal) => {
+                    curr = internal.lookup_child(key);
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut tree = BTree::new();
+    let q1 = tree.get(b"hello");
+    println!("Result {:#?}", q1);
 }
