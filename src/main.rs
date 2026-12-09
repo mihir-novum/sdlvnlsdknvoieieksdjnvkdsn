@@ -660,9 +660,11 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
         let mut header = self.header();
 
         let needed = SLOT_SIZE + key.len();
-        let free = self.free_space();
-        if free < needed {
-            return Err(PageError::PageFull);
+        if self.free_space() < needed {
+            self.compact();
+            if self.free_space() < needed {
+                return Err(PageError::PageFull);
+            }
         }
 
         let insert_idx = match self.binary_search(key) {
@@ -695,6 +697,92 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
         self.write_slot(insert_idx, slot);
 
         Ok(())
+    }
+
+    fn delete_slot(&mut self, idx: usize) {
+        let mut header = self.header();
+        let slot_count = header.slot_count as usize;
+        debug_assert!(idx < slot_count);
+
+        if idx + 1 < slot_count {
+            let src_start = PAGE_HEADER_SIZE + (idx + 1) * SLOT_SIZE;
+            let src_end = PAGE_HEADER_SIZE + slot_count * SLOT_SIZE;
+            self.bytes_mut()
+                .copy_within(src_start..src_end, src_start - SLOT_SIZE);
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let tail = PAGE_HEADER_SIZE + (slot_count - 1) * SLOT_SIZE;
+            self.bytes_mut()[tail..tail + SLOT_SIZE].fill(0);
+        }
+
+        header.slot_count -= 1;
+        header.free_start -= SLOT_SIZE as u16;
+        if header.slot_count == 0 {
+            header.free_end = CAP as u16;
+        }
+        header.write(self.raw_mut());
+    }
+
+    fn delete_child(&mut self, child: PageId) {
+        if self.leftmost_child() == child {
+            let first = self.read_slot(0);
+            self.set_leftmost_child(first.child);
+            self.delete_slot(0);
+            return;
+        }
+        let idx = (0..self.slot_count())
+            .find(|&i| self.child_at(i) == child)
+            .expect("child must exist in parent");
+        self.delete_slot(idx);
+    }
+
+    fn replace_child(&mut self, old_child: PageId, new_child: PageId) {
+        if self.leftmost_child() == old_child {
+            self.set_leftmost_child(new_child);
+            return;
+        }
+        let idx = (0..self.slot_count())
+            .find(|&i| self.child_at(i) == old_child)
+            .expect("old_child must exist in grandparent");
+        let mut slot = self.read_slot(idx);
+        slot.child = new_child;
+        self.write_slot(idx, slot);
+    }
+
+    fn compact(&mut self) {
+        let mut header = self.header();
+        let slot_count = header.slot_count as usize;
+        let old_bytes = self.bytes();
+
+        let mut scratch: RawPage<PAGE_SIZE> = RawPage::new();
+        let mut write_end = PAGE_SIZE;
+
+        for i in 0..slot_count {
+            let old_slot = self.read_slot(i);
+            let payload_len = old_slot.key_len as usize;
+            let src_start = old_slot.offset as usize;
+            let src_end = src_start + payload_len;
+
+            scratch.0[write_end - payload_len..write_end]
+                .copy_from_slice(&old_bytes[src_start..src_end]);
+
+            write_end -= payload_len;
+
+            let new_slot = InternalSlot {
+                offset: write_end as u16,
+                ..old_slot
+            };
+
+            let slot_start = PAGE_HEADER_SIZE + i * SLOT_SIZE;
+            new_slot.write(&mut scratch.0[slot_start..slot_start + SLOT_SIZE]);
+        }
+
+        header.free_end = write_end as u16;
+        header.write(&mut scratch);
+
+        self.bytes_mut().copy_from_slice(&scratch.0)
     }
 }
 
@@ -825,7 +913,77 @@ impl BTree {
         }
     }
 
-    fn scan<K, R>(&self, range: R) -> BTreeScanIter<K, R>
+    fn delete(&mut self, key: &[u8]) -> bool {
+        let mut path = [NULL_PAGE_ID; 32];
+        let mut depth = 0usize;
+        let mut curr = self.root;
+
+        loop {
+            match Page::open(self.arena.get_mut(curr)).unwrap() {
+                Page::Internal(internal) => {
+                    path[depth] = curr;
+                    depth += 1;
+                    curr = internal.lookup_child(key);
+                }
+                Page::Leaf(mut leaf) => {
+                    if !leaf.delete(key) {
+                        return false;
+                    }
+                    if leaf.slot_count() > 0 || curr == self.root {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let (old_prev, old_next) = {
+            let hdr = PageHeader::read(self.arena.get(curr)).unwrap();
+            (hdr.previous_page, hdr.next_page)
+        };
+        if old_prev != NULL_PAGE_ID {
+            let prev_raw = self.arena.get_mut(old_prev);
+            let mut hdr = PageHeader::read(prev_raw).unwrap();
+            hdr.next_page = old_next;
+            hdr.write(prev_raw);
+        }
+        if old_next != NULL_PAGE_ID {
+            let next_raw = self.arena.get_mut(old_next);
+            let mut hdr = PageHeader::read(next_raw).unwrap();
+            hdr.previous_page = old_prev;
+            hdr.write(next_raw);
+        }
+        self.arena.free(curr);
+
+        depth -= 1;
+        let parent_id = path[depth];
+
+        let survivor_to_collapse = {
+            let mut parent = InternalPage::open(self.arena.get_mut(parent_id)).unwrap();
+            parent.delete_child(curr);
+            if parent.slot_count() == 0 {
+                Some(parent.leftmost_child())
+            } else {
+                None
+            }
+        };
+
+        if let Some(survivor) = survivor_to_collapse {
+            if depth == 0 {
+                self.root = survivor;
+            } else {
+                let grandparent_id = path[depth - 1];
+                let mut grandparent =
+                    InternalPage::open(self.arena.get_mut(grandparent_id)).unwrap();
+                grandparent.replace_child(parent_id, survivor);
+            }
+            self.arena.free(parent_id);
+        }
+
+        true
+    }
+
+    fn scan<K, R>(&self, range: R) -> BTreeScanIter<'_, K, R>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
@@ -1115,6 +1273,10 @@ fn main() {
     for (k, v) in tree.scan(..233usize.to_be_bytes()) {
         println!("Key: {:?} | Value: {:?}", k, v);
     }
+
+    assert_eq!(tree.delete(b"hello"), true);
+    assert_eq!(tree.get(b"hello"), None);
+
 
     println!("All BTree tests passed!");
 }
