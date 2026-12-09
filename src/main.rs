@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
 type PageId = u32;
@@ -645,7 +646,7 @@ impl<P: DerefMut<Target = RawPage>> InternalPage<P> {
 
         let needed = SLOT_SIZE + key.len();
         let free = self.free_space();
-        if needed < free {
+        if free < needed {
             return Err(PageError::PageFull);
         }
 
@@ -729,10 +730,220 @@ impl BTree {
             }
         }
     }
+
+    fn insert(&mut self, key: &[u8], val: &[u8]) {
+        let mut path: Vec<PageId> = Vec::new();
+        let mut curr = self.root;
+
+        loop {
+            match Page::open(self.arena.get_mut(curr)).unwrap() {
+                Page::Internal(internal) => {
+                    path.push(curr);
+                    curr = internal.lookup_child(key);
+                }
+                Page::Leaf(mut leaf) => {
+                    if leaf.insert(key, val).is_ok() {
+                        return;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        let mut carry = Some(self.split_leaf(curr, key, val));
+
+        while let Some((sep_key, right_id)) = carry.take() {
+            match path.pop() {
+                None => {
+                    let new_root = self.arena.alloc(PageType::Internal);
+                    let mut root_page = InternalPage::open(self.arena.get_mut(new_root)).unwrap();
+                    root_page.set_leftmost_child(self.root);
+                    root_page
+                        .insert(&sep_key, right_id)
+                        .expect("fresh root always fits one key");
+                    self.root = new_root;
+                }
+                Some(parent_id) => {
+                    let mut parent = InternalPage::open(self.arena.get_mut(parent_id)).unwrap();
+                    if parent.insert(&sep_key, right_id).is_err() {
+                        carry = Some(self.split_internal(parent_id, &sep_key, right_id));
+                    }
+                }
+            }
+        }
+    }
+
+    fn split_leaf(&mut self, left_id: PageId, new_key: &[u8], new_val: &[u8]) -> (Vec<u8>, PageId) {
+        let (entries, old_prev, old_next) = {
+            let leaf = LeafPage::open(self.arena.get(left_id)).unwrap();
+            let header = leaf.header();
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = (0..leaf.slot_count())
+                .map(|i| (leaf.key_at(i).to_vec(), leaf.key_at(i).to_vec()))
+                .collect();
+
+            match leaf.binary_search(new_key) {
+                Ok(idx) => entries[idx].1 = new_val.to_vec(),
+                Err(idx) => entries.insert(idx, (new_key.to_vec(), new_val.to_vec())),
+            }
+            (entries, header.previous_page, header.next_page)
+        };
+
+        let total_bytes: usize = entries
+            .iter()
+            .map(|(k, v)| SLOT_SIZE + k.len() + v.len())
+            .sum();
+        let half = total_bytes / 2;
+        let mut left_bytes = 0;
+        let mut mid = 1;
+        for (i, (k, v)) in entries.iter().enumerate() {
+            let sz = SLOT_SIZE + k.len() + v.len();
+            if i >= 1 && left_bytes + sz > half {
+                mid = i;
+                break;
+            }
+            left_bytes += sz;
+            mid = i + 1;
+            if mid >= entries.len() - 1 {
+                mid = entries.len() - 1;
+                break;
+            }
+        }
+
+        let right_id = self.arena.alloc(PageType::Leaf);
+        let sep_key = entries[mid].0.clone(); // COPY UP!
+
+        {
+            let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
+
+            let mut left_hdr = PageHeader::new(PageType::Leaf);
+            left_hdr.previous_page = old_prev;
+            left_hdr.next_page = right_id;
+            #[cfg(debug_assertions)]
+            left_raw.0.fill(0);
+            left_hdr.write(left_raw);
+
+            let mut right_hdr = PageHeader::new(PageType::Leaf);
+            right_hdr.previous_page = left_id;
+            right_hdr.next_page = old_next;
+            right_hdr.write(right_raw);
+
+            let mut left = LeafPage::open(left_raw).unwrap();
+            for (k, v) in &entries[..mid] {
+                left.insert(k, v).expect("left half must fit");
+            }
+
+            let mut right = LeafPage::open(right_raw).unwrap();
+            for (k, v) in &entries[mid..] {
+                right.insert(k, v).expect("right half must fit");
+            }
+        }
+
+        if old_next != NULL_PAGE_ID {
+            let next_raw = self.arena.get_mut(old_next);
+            let mut next_hdr = PageHeader::read(next_raw).unwrap();
+            next_hdr.previous_page = right_id;
+            next_hdr.write(next_raw);
+        }
+
+        (sep_key, right_id)
+    }
+
+    fn split_internal(
+        &mut self,
+        left_id: PageId,
+        sep_key: &[u8],
+        right_child: PageId,
+    ) -> (Vec<u8>, PageId) {
+        let (entries, old_leftmost) = {
+            let internal = InternalPage::open(self.arena.get(left_id)).unwrap();
+            let old_leftmost = internal.leftmost_child();
+            let mut entries: Vec<(Vec<u8>, PageId)> = (0..internal.slot_count())
+                .map(|i| (internal.key_at(i).to_vec(), internal.child_at(i)))
+                .collect();
+
+            let idx = internal.binary_search(sep_key).unwrap_err();
+            entries.insert(idx, (sep_key.to_vec(), right_child));
+            (entries, old_leftmost)
+        };
+
+        let total_bytes: usize = entries.iter().map(|(k, _)| SLOT_SIZE + k.len()).sum();
+        let half = total_bytes / 2;
+        let max_mid = entries.len().saturating_sub(2).max(1);
+        let mut left_bytes = 0;
+        let mut mid = 1;
+        for (i, (k, _)) in entries.iter().enumerate() {
+            let sz = SLOT_SIZE + k.len();
+            if i >= 1 && left_bytes + sz > half {
+                mid = i;
+                break;
+            }
+            left_bytes += sz;
+            mid = i + 1;
+            if mid >= max_mid {
+                mid = max_mid;
+                break;
+            }
+        }
+
+        let right_id = self.arena.alloc(PageType::Internal);
+        let promoted_key = entries[mid].0.clone();
+        let right_leftmost = entries[mid].1;
+
+        {
+            let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
+
+            let mut left_hdr = PageHeader::new(PageType::Internal);
+            left_hdr.leftmost_child = old_leftmost;
+            #[cfg(debug_assertions)]
+            left_raw.0.fill(0);
+            left_hdr.write(left_raw);
+
+            let mut left = InternalPage::open(left_raw).unwrap();
+            for (k, c) in &entries[..mid] {
+                left.insert(k, *c).expect("left internal half must fit");
+            }
+
+            let mut right = InternalPage::open(right_raw).unwrap();
+            right.set_leftmost_child(right_leftmost);
+            for (k, c) in &entries[mid + 1..] {
+                right.insert(k, *c).expect("right internal half must fit");
+            }
+        }
+
+        (promoted_key, right_id)
+    }
 }
 
 fn main() {
     let mut tree = BTree::new();
-    let q1 = tree.get(b"hello");
-    println!("Result {:#?}", q1);
+    let mut btmap: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    for i in 0usize..20_000_00 {
+        let key = i.to_be_bytes();
+        let value = i.to_be_bytes();
+
+        tree.insert(&key, &value);
+        btmap.insert(key.to_vec(), value.to_vec());
+    }
+
+    tree.insert(b"hello", b"world");
+    btmap.insert(b"hello".to_vec(), b"world".to_vec());
+
+    for (key, expected) in &btmap {
+        let actual = tree.get(key);
+
+        assert_eq!(
+            actual,
+            Some(expected.as_slice()),
+            "Mismatch for key: {:?}",
+            key
+        );
+    }
+
+    assert_eq!(tree.get(b"missing"), None);
+
+    assert_eq!(tree.get(b"hello"), Some(b"world".as_slice()));
+
+    println!("All BTree tests passed!");
 }
