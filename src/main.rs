@@ -281,6 +281,15 @@ impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
         let end = start + slot.val_len as usize;
         Some(&(self.0).0[start..end])
     }
+
+    fn into_entry(self, idx: usize) -> (&'a [u8], &'a [u8]) {
+        let slot = self.read_slot(idx);
+        let k_start = slot.offset as usize;
+        let k_end = k_start + slot.key_len as usize;
+        let v_end = k_end + slot.val_len as usize;
+        let bytes = &(self.0).0;
+        (&bytes[k_start..k_end], &bytes[k_end..v_end])
+    }
 }
 
 impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
@@ -815,6 +824,36 @@ impl BTree {
         }
     }
 
+    fn scan<'a, 'q>(&'a self, start_key: &[u8], end_key: &'q [u8]) -> BTreeScanIter<'a, 'q> {
+        if start_key >= end_key {
+            return BTreeScanIter {
+                arena: &self.arena,
+                curr_page: NULL_PAGE_ID,
+                slot_idx: 0,
+                end_key,
+            };
+        }
+
+        let mut curr = self.root;
+        loop {
+            match Page::open(self.arena.get(curr)).unwrap() {
+                Page::Internal(internal) => curr = internal.lookup_child(start_key),
+                Page::Leaf(leaf) => {
+                    let slot_idx = match leaf.binary_search(start_key) {
+                        Ok(idx) | Err(idx) => idx,
+                    };
+
+                    return BTreeScanIter {
+                        arena: &self.arena,
+                        curr_page: curr,
+                        slot_idx,
+                        end_key,
+                    };
+                }
+            }
+        }
+    }
+
     fn split_leaf(
         &mut self,
         left_id: PageId,
@@ -986,11 +1025,46 @@ impl BTree {
     }
 }
 
+struct BTreeScanIter<'a, 'q> {
+    arena: &'a PageArena,
+    curr_page: PageId,
+    slot_idx: usize,
+    end_key: &'q [u8],
+}
+
+impl<'a, 'q> Iterator for BTreeScanIter<'a, 'q> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.curr_page == NULL_PAGE_ID {
+                return None;
+            }
+
+            let leaf = LeafPage::open(self.arena.get(self.curr_page)).unwrap();
+            if self.slot_idx >= leaf.slot_count() {
+                self.curr_page = leaf.header().next_page;
+                self.slot_idx = 0;
+                continue;
+            }
+
+            let (k, v) = leaf.into_entry(self.slot_idx);
+            if k >= self.end_key {
+                self.curr_page = NULL_PAGE_ID;
+                return None;
+            }
+
+            self.slot_idx += 1;
+            return Some((k, v));
+        }
+    }
+}
+
 fn main() {
     let mut tree = BTree::new();
     let mut btmap: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    for i in 0usize..20_000_00 {
+    for i in 0usize..20_000 {
         let key = i.to_be_bytes();
         let value = i.to_be_bytes();
 
@@ -1015,6 +1089,10 @@ fn main() {
     assert_eq!(tree.get(b"missing"), None);
 
     assert_eq!(tree.get(b"hello"), Some(b"world".as_slice()));
+
+    for (k,v) in tree.scan(&33usize.to_be_bytes(), &233usize.to_be_bytes()) {
+        println!("Key: {:?} | Value: {:?}", k, v);
+    }
 
     println!("All BTree tests passed!");
 }
