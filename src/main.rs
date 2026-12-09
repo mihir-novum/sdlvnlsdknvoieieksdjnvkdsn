@@ -4,8 +4,10 @@ use std::ops::{Deref, DerefMut};
 type PageId = u32;
 
 const PAGE_SIZE: usize = 128;
-
 const NULL_PAGE_ID: u32 = u32::MAX;
+const PAGE_HEADER_SIZE: usize = 24;
+const SLOT_SIZE: usize = 8;
+
 #[derive(Debug, Clone, Copy)]
 #[repr(align(64))]
 struct RawPage([u8; PAGE_SIZE]);
@@ -48,17 +50,16 @@ enum PageHeaderError {
 }
 
 struct PageHeader {
-    magic: [u8; 3],        // 3bytes
-    page_type: PageType,   // 1bytes
-    next_page: PageId,     // 4bytes
-    previous_page: PageId, // 4bytes
-    slot_count: u16,       // 2bytes
-    free_start: u16,       // 2bytes
-    free_end: u16,         // 2bytes
-    _reserved: [u8; 6],    // 6bytes reserved
+    magic: [u8; 3],         // 3bytes
+    page_type: PageType,    // 1bytes
+    next_page: PageId,      // 4bytes
+    previous_page: PageId,  // 4bytes
+    slot_count: u16,        // 2bytes
+    free_start: u16,        // 2bytes
+    free_end: u16,          // 2bytes
+    leftmost_child: PageId, // 4bytes
+    _reserved: [u8; 2],     // 2bytes reserved
 }
-
-const PAGE_HEADER_SIZE: usize = size_of::<PageHeader>();
 
 impl PageHeader {
     fn new(page_type: PageType) -> Self {
@@ -70,7 +71,8 @@ impl PageHeader {
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: PAGE_SIZE as u16,
-            _reserved: [0u8; 6],
+            leftmost_child: NULL_PAGE_ID,
+            _reserved: [0u8; 2],
         }
     }
 
@@ -82,7 +84,8 @@ impl PageHeader {
         buf.0[12..14].copy_from_slice(&self.slot_count.to_le_bytes());
         buf.0[14..16].copy_from_slice(&self.free_start.to_le_bytes());
         buf.0[16..18].copy_from_slice(&self.free_end.to_le_bytes());
-        buf.0[18..24].copy_from_slice(&self._reserved);
+        buf.0[18..22].copy_from_slice(&self.leftmost_child.to_le_bytes());
+        buf.0[22..24].copy_from_slice(&self._reserved);
     }
 
     fn read(buf: &RawPage) -> Result<Self, PageHeaderError> {
@@ -128,7 +131,12 @@ impl PageHeader {
                     .try_into()
                     .map_err(|_| PageHeaderError::FailedToReadHeader)?,
             ),
-            _reserved: buf.0[18..24]
+            leftmost_child: PageId::from_le_bytes(
+                buf.0[18..22]
+                    .try_into()
+                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
+            ),
+            _reserved: buf.0[22..24]
                 .try_into()
                 .map_err(|_| PageHeaderError::FailedToReadHeader)?,
         })
@@ -162,6 +170,12 @@ impl PageArena {
 
         if let Some(id) = self.freelist.pop() {
             let page = self.get_mut(id);
+
+            assert_eq!(
+                PageType::from(page.0[3]),
+                PageType::Free,
+                "corrupt freelist entry {id}"
+            );
 
             assert_ne!(
                 header.page_type,
@@ -250,8 +264,6 @@ impl LeafSlot {
         buf[7] = self._reserved;
     }
 }
-
-const SLOT_SIZE: usize = size_of::<LeafSlot>();
 
 struct LeafPage<P>(P);
 
@@ -361,7 +373,171 @@ impl<P: DerefMut<Target = RawPage>> LeafPage<P> {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+struct InternalSlot {
+    offset: u16,   // 2bytes
+    key_len: u16,  // 2bytes
+    child: PageId, // 4bytes
+}
+
+impl InternalSlot {
+    fn read(buf: &[u8]) -> Self {
+        Self {
+            offset: u16::from_le_bytes(buf[0..2].try_into().unwrap()),
+            key_len: u16::from_le_bytes(buf[2..4].try_into().unwrap()),
+            child: PageId::from_le_bytes(buf[4..8].try_into().unwrap()),
+        }
+    }
+
+    fn write(&self, buf: &mut [u8]) {
+        buf[0..2].copy_from_slice(&self.offset.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.key_len.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.child.to_le_bytes());
+    }
+}
+
 struct InternalPage<P>(P);
+
+impl<P: Deref<Target = RawPage>> InternalPage<P> {
+    fn open(raw: P) -> Result<Self, PageHeaderError> {
+        let header = PageHeader::read(&*raw)?;
+        if header.page_type != PageType::Internal {
+            return Err(PageHeaderError::InvalidPageType);
+        }
+
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    fn raw(&self) -> &RawPage {
+        &self.0
+    }
+
+    fn bytes(&self) -> &[u8; PAGE_SIZE] {
+        &self.0.0
+    }
+
+    fn header(&self) -> PageHeader {
+        PageHeader::read(self.raw()).expect("already validated on open")
+    }
+
+    fn slot_count(&self) -> usize {
+        self.header().slot_count as usize
+    }
+
+    fn free_space(&self) -> usize {
+        let header = self.header();
+        (header.free_end - header.free_start) as usize
+    }
+
+    fn read_slot(&self, idx: usize) -> InternalSlot {
+        debug_assert!(idx < self.slot_count());
+        let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+        InternalSlot::read(&self.bytes()[start..start + SLOT_SIZE])
+    }
+
+    fn key_at(&self, idx: usize) -> &[u8] {
+        let slot = self.read_slot(idx);
+        let start = slot.offset as usize;
+        let end = start + slot.key_len as usize;
+        &self.bytes()[start..end]
+    }
+
+    fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
+        let mut lo = 0;
+        let mut hi = self.slot_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key_at(mid).cmp(key) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    fn leftmost_child(&self) -> PageId {
+        self.header().leftmost_child
+    }
+
+    fn child_at(&self, idx: usize) -> PageId {
+        self.read_slot(idx).child
+    }
+
+    fn lookup_child(&self, key: &[u8]) -> PageId {
+        match self.binary_search(key) {
+            Ok(idx) => self.child_at(idx),
+            Err(0) => self.leftmost_child(),
+            Err(idx) => self.child_at(idx - 1),
+        }
+    }
+}
+
+impl<P: DerefMut<Target = RawPage>> InternalPage<P> {
+    #[inline]
+    fn raw_mut(&mut self) -> &mut RawPage {
+        &mut self.0
+    }
+
+    #[inline]
+    fn bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+        &mut self.0.0
+    }
+
+    fn write_slot(&mut self, idx: usize, slot: InternalSlot) {
+        let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+        slot.write(&mut self.bytes_mut()[start..start + SLOT_SIZE]);
+    }
+
+    fn set_leftmost_child(&mut self, child: PageId) {
+        let mut header = self.header();
+        header.leftmost_child = child;
+        header.write(self.raw_mut());
+    }
+
+    fn insert(&mut self, key: &[u8], right_child: PageId) -> Result<(), PageError> {
+        let mut header = self.header();
+
+        let needed = SLOT_SIZE + key.len();
+        let free = self.free_space();
+        if needed < free {
+            return Err(PageError::PageFull);
+        }
+
+        let insert_idx = match self.binary_search(key) {
+            Ok(_) => panic!("duplicate separator key in internal page"),
+            Err(idx) => idx,
+        };
+
+        let key_len = key.len() as u16;
+        let new_free_end = header.free_end - key_len;
+        self.bytes_mut()[new_free_end as usize..header.free_end as usize].copy_from_slice(key);
+
+        let old_slot_count = header.slot_count as usize;
+        if insert_idx < old_slot_count {
+            let src_start = PAGE_HEADER_SIZE + insert_idx * SLOT_SIZE;
+            let src_end = PAGE_HEADER_SIZE + old_slot_count * SLOT_SIZE;
+            self.bytes_mut()
+                .copy_within(src_start..src_end, src_start + SLOT_SIZE);
+        }
+
+        header.slot_count += 1;
+        header.free_start += SLOT_SIZE as u16;
+        header.free_end = new_free_end;
+        header.write(self.raw_mut());
+
+        let slot = InternalSlot {
+            offset: new_free_end,
+            key_len,
+            child: right_child,
+        };
+        self.write_slot(insert_idx, slot);
+
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 enum PageError {
@@ -379,7 +555,7 @@ impl<P: Deref<Target = RawPage>> Page<P> {
         let header = PageHeader::read(&*raw)?;
         match header.page_type {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
-            PageType::Internal => Ok(Page::Leaf(LeafPage(raw))),
+            PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
             PageType::Invalid | PageType::Free => Err(PageHeaderError::InvalidPageType),
         }
     }
