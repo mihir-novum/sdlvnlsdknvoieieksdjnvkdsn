@@ -355,21 +355,154 @@ impl<P: DerefMut<Target = RawPage>> LeafPage<P> {
     }
 
     fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
-        // 1. Call `self.binary_search(key)`
-        // 2. If Ok(idx) -> update existing key (in-place if new val fits, or alloc new payload / compact)
-        // 3. If Err(insert_idx) -> check `self.free_space()`, compact() if needed,
-        //    write payload at `free_end - (key.len() + val.len())`,
-        //    shift slots `[insert_idx..slot_count]` right with `copy_within`,
-        //    write new slot, update `header.slot_count`, `free_start`, `free_end` via `header.write(self.raw_mut())`.
-        todo!()
+        let payload_len = key.len() + val.len();
+
+        match self.binary_search(key) {
+            Ok(idx) => {
+                let mut slot = self.read_slot(idx);
+                let old_val_len = slot.val_len as usize;
+
+                if val.len() <= old_val_len {
+                    let val_start = (slot.offset + slot.key_len) as usize;
+                    self.bytes_mut()[val_start..val_start + val.len()].copy_from_slice(val);
+                    slot.val_len = val.len() as u16;
+                    self.write_slot(idx, slot);
+                    return Ok(());
+                }
+
+                if self.free_space() < payload_len {
+                    self.compact();
+                    if self.free_space() < payload_len {
+                        return Err(PageError::PageFull);
+                    }
+
+                    slot = self.read_slot(idx);
+                }
+
+                let mut header = self.header();
+                let old_free_end = header.free_end as usize;
+                let new_free_end = old_free_end - payload_len;
+
+                self.bytes_mut()[new_free_end..new_free_end + key.len()].copy_from_slice(key);
+                self.bytes_mut()[new_free_end + key.len()..old_free_end].copy_from_slice(val);
+
+                header.free_end = new_free_end as u16;
+                header.write(self.raw_mut());
+
+                slot.offset = new_free_end as u16;
+                slot.val_len = val.len() as u16;
+                self.write_slot(idx, slot);
+
+                Ok(())
+            }
+            Err(idx) => {
+                let needed = SLOT_SIZE + payload_len;
+
+                if self.free_space() < needed {
+                    self.compact();
+                    if self.free_space() < needed {
+                        return Err(PageError::PageFull);
+                    }
+                }
+
+                let mut header = self.header();
+                let old_free_end = header.free_end as usize;
+                let new_free_end = old_free_end - payload_len;
+
+                self.bytes_mut()[new_free_end..new_free_end + key.len()].copy_from_slice(key);
+                self.bytes_mut()[new_free_end + key.len()..old_free_end].copy_from_slice(val);
+
+                let old_slot_count = header.slot_count as usize;
+                if idx < old_slot_count {
+                    let src_start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+                    let src_end = PAGE_HEADER_SIZE + old_slot_count * SLOT_SIZE;
+
+                    self.bytes_mut()
+                        .copy_within(src_start..src_end, src_start + SLOT_SIZE);
+                }
+
+                header.slot_count += 1;
+                header.free_start += SLOT_SIZE as u16;
+                header.free_end = new_free_end as u16;
+                header.write(self.raw_mut());
+
+                let slot = LeafSlot {
+                    offset: new_free_end as u16,
+                    key_len: key.len() as u16,
+                    val_len: val.len() as u16,
+                    flags: 0,
+                    _reserved: 0,
+                };
+
+                self.write_slot(idx, slot);
+
+                Ok(())
+            }
+        }
     }
 
     fn delete(&mut self, key: &[u8]) -> bool {
-        todo!()
+        let idx = match self.binary_search(key) {
+            Ok(idx) => idx,
+            Err(_) => return false,
+        };
+
+        let mut header = self.header();
+        let slot_count = header.slot_count as usize;
+
+        if idx + 1 < slot_count {
+            let src_start = PAGE_HEADER_SIZE + (idx + 1) * SLOT_SIZE;
+            let src_end = PAGE_HEADER_SIZE + slot_count * SLOT_SIZE;
+            self.bytes_mut()
+                .copy_within(src_start..src_end, src_start - SLOT_SIZE);
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let tail = PAGE_HEADER_SIZE + (slot_count - 1) * SLOT_SIZE;
+            self.bytes_mut()[tail..tail + SLOT_SIZE].fill(0);
+        }
+
+        header.slot_count -= 1;
+        header.free_start -= SLOT_SIZE as u16;
+
+        header.write(self.raw_mut());
+
+        true
     }
 
     fn compact(&mut self) {
-        todo!()
+        let mut header = self.header();
+        let slot_count = header.slot_count as usize;
+        let old_bytes = self.bytes();
+
+        let mut scratch = RawPage::new();
+        let mut write_end = PAGE_SIZE;
+
+        for i in 0..slot_count {
+            let old_slot = self.read_slot(i);
+            let payload_len = old_slot.key_len as usize + old_slot.val_len as usize;
+            let src_start = old_slot.offset as usize;
+            let src_end = src_start + payload_len;
+
+            scratch.0[write_end - payload_len..write_end]
+                .copy_from_slice(&old_bytes[src_start..src_end]);
+
+            write_end -= payload_len;
+
+            let new_slot = LeafSlot {
+                offset: write_end as u16,
+                ..old_slot
+            };
+
+            let slot_start = PAGE_HEADER_SIZE + i * SLOT_SIZE;
+            new_slot.write(&mut scratch.0[slot_start..slot_start + SLOT_SIZE]);
+        }
+
+        header.free_end = write_end as u16;
+        header.write(&mut scratch);
+
+        self.bytes_mut().copy_from_slice(&scratch.0)
     }
 }
 
