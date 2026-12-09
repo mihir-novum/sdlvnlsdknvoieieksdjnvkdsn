@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
+use std::collections::{BTreeMap, Bound};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut, RangeBounds};
 
 type PageId = u32;
 
@@ -824,33 +825,43 @@ impl BTree {
         }
     }
 
-    fn scan<'a, 'q>(&'a self, start_key: &[u8], end_key: &'q [u8]) -> BTreeScanIter<'a, 'q> {
-        if start_key >= end_key {
-            return BTreeScanIter {
-                arena: &self.arena,
-                curr_page: NULL_PAGE_ID,
-                slot_idx: 0,
-                end_key,
-            };
-        }
-
+    fn scan<K, R>(&self, range: R) -> BTreeScanIter<K, R>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
         let mut curr = self.root;
-        loop {
+        let slot_idx = loop {
             match Page::open(self.arena.get(curr)).unwrap() {
-                Page::Internal(internal) => curr = internal.lookup_child(start_key),
-                Page::Leaf(leaf) => {
-                    let slot_idx = match leaf.binary_search(start_key) {
-                        Ok(idx) | Err(idx) => idx,
+                Page::Internal(internal) => {
+                    curr = match range.start_bound() {
+                        Bound::Included(k) | Bound::Excluded(k) => {
+                            internal.lookup_child(k.as_ref())
+                        }
+                        Bound::Unbounded => internal.leftmost_child(),
                     };
-
-                    return BTreeScanIter {
-                        arena: &self.arena,
-                        curr_page: curr,
-                        slot_idx,
-                        end_key,
+                }
+                Page::Leaf(leaf) => {
+                    break match range.start_bound() {
+                        Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) | Err(idx) => idx,
+                        },
+                        Bound::Excluded(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) => idx + 1,
+                            Err(idx) => idx,
+                        },
+                        Bound::Unbounded => 0,
                     };
                 }
             }
+        };
+
+        BTreeScanIter {
+            arena: &self.arena,
+            curr_page: curr,
+            slot_idx,
+            range,
+            _marker: PhantomData,
         }
     }
 
@@ -1025,14 +1036,19 @@ impl BTree {
     }
 }
 
-struct BTreeScanIter<'a, 'q> {
+struct BTreeScanIter<'a, K: ?Sized, R> {
     arena: &'a PageArena,
     curr_page: PageId,
     slot_idx: usize,
-    end_key: &'q [u8],
+    range: R,
+    _marker: PhantomData<fn(&K)>,
 }
 
-impl<'a, 'q> Iterator for BTreeScanIter<'a, 'q> {
+impl<'a, K, R> Iterator for BTreeScanIter<'a, K, R>
+where
+    K: AsRef<[u8]> + ?Sized,
+    R: RangeBounds<K>,
+{
     type Item = (&'a [u8], &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1049,7 +1065,13 @@ impl<'a, 'q> Iterator for BTreeScanIter<'a, 'q> {
             }
 
             let (k, v) = leaf.into_entry(self.slot_idx);
-            if k >= self.end_key {
+            let in_bounds = match self.range.end_bound() {
+                Bound::Included(end) => k <= end.as_ref(),
+                Bound::Excluded(end) => k < end.as_ref(),
+                Bound::Unbounded => true,
+            };
+
+            if !in_bounds {
                 self.curr_page = NULL_PAGE_ID;
                 return None;
             }
@@ -1090,7 +1112,7 @@ fn main() {
 
     assert_eq!(tree.get(b"hello"), Some(b"world".as_slice()));
 
-    for (k,v) in tree.scan(&33usize.to_be_bytes(), &233usize.to_be_bytes()) {
+    for (k, v) in tree.scan(..233usize.to_be_bytes()) {
         println!("Key: {:?} | Value: {:?}", k, v);
     }
 
