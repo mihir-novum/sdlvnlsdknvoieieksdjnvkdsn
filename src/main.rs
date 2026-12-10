@@ -1,5 +1,6 @@
 mod pod;
 mod disk;
+mod pool;
 
 use crate::pod::{
     Pod, pod_from_bytes, pod_from_bytes_mut, pod_slice_from_bytes, pod_slice_from_bytes_mut,
