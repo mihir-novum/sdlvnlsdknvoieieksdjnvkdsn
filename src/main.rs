@@ -90,10 +90,10 @@ struct PageHeader {
 }
 
 impl PageHeader {
-    const SLOT_COUNT: usize = 12;
-    const FREE_START: usize = 14;
-    const FREE_END: usize = 16;
-    const LEFTMOST_CHILD: usize = 18;
+    const LEFTMOST_CHILD: usize = 12;
+    const SLOT_COUNT: usize = 16;
+    const FREE_START: usize = 18;
+    const FREE_END: usize = 20;
     const TOMBSTONE_COUNT: usize = 22;
 
     fn new(page_type: PageType) -> Self {
@@ -106,10 +106,10 @@ impl PageHeader {
             page_type,
             next_page: NULL_PAGE_ID,
             previous_page: NULL_PAGE_ID,
+            leftmost_child: NULL_PAGE_ID,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: cap as u16,
-            leftmost_child: NULL_PAGE_ID,
             tombstone_count: 0,
         }
     }
@@ -140,10 +140,10 @@ impl PageHeader {
         buf.0[3] = self.page_type as u8;
         buf.0[4..8].copy_from_slice(&self.next_page.to_le_bytes());
         buf.0[8..12].copy_from_slice(&self.previous_page.to_le_bytes());
-        buf.0[12..14].copy_from_slice(&self.slot_count.to_le_bytes());
-        buf.0[14..16].copy_from_slice(&self.free_start.to_le_bytes());
-        buf.0[16..18].copy_from_slice(&self.free_end.to_le_bytes());
-        buf.0[18..22].copy_from_slice(&self.leftmost_child.to_le_bytes());
+        buf.0[12..16].copy_from_slice(&self.leftmost_child.to_le_bytes());
+        buf.0[16..18].copy_from_slice(&self.slot_count.to_le_bytes());
+        buf.0[18..20].copy_from_slice(&self.free_start.to_le_bytes());
+        buf.0[20..22].copy_from_slice(&self.free_end.to_le_bytes());
         buf.0[22..24].copy_from_slice(&self.tombstone_count.to_le_bytes());
     }
 
@@ -175,23 +175,23 @@ impl PageHeader {
                     .try_into()
                     .map_err(|_| PageHeaderError::FailedToReadHeader)?,
             ),
+            leftmost_child: PageId::from_le_bytes(
+                buf.0[12..16]
+                    .try_into()
+                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
+            ),
             slot_count: u16::from_le_bytes(
-                buf.0[12..14]
-                    .try_into()
-                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
-            ),
-            free_start: u16::from_le_bytes(
-                buf.0[14..16]
-                    .try_into()
-                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
-            ),
-            free_end: u16::from_le_bytes(
                 buf.0[16..18]
                     .try_into()
                     .map_err(|_| PageHeaderError::FailedToReadHeader)?,
             ),
-            leftmost_child: PageId::from_le_bytes(
-                buf.0[18..22]
+            free_start: u16::from_le_bytes(
+                buf.0[18..20]
+                    .try_into()
+                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
+            ),
+            free_end: u16::from_le_bytes(
+                buf.0[20..22]
                     .try_into()
                     .map_err(|_| PageHeaderError::FailedToReadHeader)?,
             ),
