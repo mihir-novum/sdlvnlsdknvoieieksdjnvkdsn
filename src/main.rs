@@ -4,6 +4,7 @@ use crate::pod::{
     Pod, pod_from_bytes, pod_from_bytes_mut, pod_slice_from_bytes, pod_slice_from_bytes_mut,
 };
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{Bound, HashSet};
 use std::ops::{Deref, DerefMut, RangeBounds};
 
@@ -30,6 +31,89 @@ fn make_key_head(key: &[u8]) -> u32 {
     let n = key.len().min(4);
     buf[..n].copy_from_slice(&key[..n]);
     u32::from_be_bytes(buf)
+}
+
+trait HasKeyHead {
+    fn key_head(&self) -> u32;
+    fn key_range(&self) -> std::ops::Range<usize>;
+}
+
+impl HasKeyHead for LeafSlot {
+    #[inline(always)]
+    fn key_head(&self) -> u32 {
+        self.key_head
+    }
+    #[inline(always)]
+    fn key_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset as usize;
+        start..start + self.key_len as usize
+    }
+}
+
+impl HasKeyHead for InternalSlot {
+    #[inline(always)]
+    fn key_head(&self) -> u32 {
+        self.key_head
+    }
+    #[inline(always)]
+    fn key_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset as usize;
+        start..start + self.key_len as usize
+    }
+}
+
+#[inline]
+fn branchless_lower_bound_head<S: HasKeyHead>(slots: &[S], target_head: u32) -> usize {
+    if slots.is_empty() {
+        return 0;
+    }
+    let mut base = 0usize;
+    let mut len = slots.len();
+    while len > 1 {
+        let half = len / 2;
+        let mid = base + half;
+        base = std::hint::select_unpredictable(
+            slots[mid].key_head() < target_head,
+            mid,
+            base,
+        );
+        len -= half;
+    }
+    base + usize::from(slots[base].key_head() < target_head)
+}
+
+#[inline]
+fn branchless_binary_search<S: HasKeyHead>(
+    slots: &[S],
+    bytes: &[u8],
+    key: &[u8],
+) -> Result<usize, usize> {
+    let target_head = make_key_head(key);
+    let idx = branchless_lower_bound_head(slots, target_head);
+
+    if idx >= slots.len() || slots[idx].key_head() != target_head {
+        return Err(idx);
+    }
+
+    match bytes[slots[idx].key_range()].cmp(key) {
+        Ordering::Equal => return Ok(idx),
+        Ordering::Greater => return Err(idx),
+        Ordering::Less => {}
+    }
+
+    let next = idx + 1;
+    if next >= slots.len() || slots[next].key_head() != target_head {
+        return Err(next);
+    }
+
+    match slots[next..].binary_search_by(|s| {
+        s.key_head()
+            .cmp(&target_head)
+            .then_with(|| bytes[s.key_range()].cmp(key))
+    }) {
+        Ok(pos) => Ok(next + pos),
+        Err(pos) => Err(next + pos),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -450,15 +534,7 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     }
 
     fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
-        let target_head = make_key_head(key);
-        let bytes = self.bytes();
-        self.slots().binary_search_by(|slot| {
-            slot.key_head.cmp(&target_head).then_with(|| {
-                let start = slot.offset as usize;
-                let end = start + slot.key_len as usize;
-                bytes[start..end].cmp(key)
-            })
-        })
+        branchless_binary_search(self.slots(), self.bytes(), key)
     }
 
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -816,15 +892,7 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     }
 
     fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
-        let target_head = make_key_head(key);
-        let bytes = self.bytes();
-        self.slots().binary_search_by(|slot| {
-            slot.key_head.cmp(&target_head).then_with(|| {
-                let start = slot.offset as usize;
-                let end = start + slot.key_len as usize;
-                bytes[start..end].cmp(key)
-            })
-        })
+        branchless_binary_search(self.slots(), self.bytes(), key)
     }
 
     #[inline(always)]
