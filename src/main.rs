@@ -1,7 +1,9 @@
+mod database;
 mod disk;
 mod pod;
 mod pool;
 
+use crate::database::Database;
 use crate::pod::{
     Pod, pod_from_bytes, pod_from_bytes_mut, pod_slice_from_bytes, pod_slice_from_bytes_mut,
 };
@@ -1143,25 +1145,13 @@ impl SplitBias {
     }
 }
 
-struct BTree {
-    pool: BufferPool,
-}
+pub struct RawBTree;
 
-impl BTree {
-    fn open(path: impl AsRef<Path>, pool_size: usize) -> std::io::Result<Self> {
-        Ok(Self {
-            pool: BufferPool::open(path, pool_size)?,
-        })
-    }
-
-    fn flush(&self) -> std::io::Result<()> {
-        self.pool.flush_all()
-    }
-
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut curr = self.pool.root_page();
+impl RawBTree {
+    pub fn get(pool: &BufferPool, root: PageId, key: &[u8]) -> Option<Vec<u8>> {
+        let mut curr = root;
         loop {
-            match Page::open(self.pool.fetch_read(curr)).unwrap() {
+            match Page::open(pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => curr = internal.lookup_child(key),
                 Page::Leaf(leaf) => {
                     enum Extracted {
@@ -1178,7 +1168,7 @@ impl BTree {
                     return extracted.map(|e| match e {
                         Extracted::Inline(v) => v,
                         Extracted::Overflow { head, total_len } => {
-                            self.pool.read_overflow_chain(head, total_len)
+                            pool.read_overflow_chain(head, total_len)
                         }
                     });
                 }
@@ -1186,7 +1176,7 @@ impl BTree {
         }
     }
 
-    fn insert(&mut self, key: &[u8], val: &[u8]) {
+    pub fn insert(pool: &BufferPool, root: &mut PageId, key: &[u8], val: &[u8]) {
         assert!(
             key.len() <= MAX_KEY_SIZE,
             "key len should be <= {MAX_KEY_SIZE}"
@@ -1194,7 +1184,7 @@ impl BTree {
 
         let mut stub_buf = [0u8; OVERFLOW_STUB_SIZE];
         let (val_slice, flags): (&[u8], u8) = if val.len() > MAX_INLINE_VAL_SIZE {
-            let head = self.pool.alloc_overflow_chain(val);
+            let head = pool.alloc_overflow_chain(val);
             stub_buf = encode_overflow_stub(head, val.len());
             (&stub_buf, LeafSlot::FLAG_OVERFLOW)
         } else {
@@ -1203,10 +1193,10 @@ impl BTree {
 
         let mut path = [NULL_PAGE_ID; 32];
         let mut depth = 0usize;
-        let mut curr = self.pool.root_page();
+        let mut curr = *root;
 
         loop {
-            match Page::open(self.pool.fetch_read(curr)).unwrap() {
+            match Page::open(pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
@@ -1218,21 +1208,21 @@ impl BTree {
 
         // Now upgrade ONLY the target leaf to a write guard!
         let inserted = {
-            let mut leaf = LeafPage::open(self.pool.fetch_write(curr)).unwrap();
+            let mut leaf = LeafPage::open(pool.fetch_write(curr)).unwrap();
             leaf.insert_with_flags(key, val_slice, flags)
         }; // write guard drops immediately!
 
         match inserted {
             Ok(old_overflow) => {
                 if let Some(old_head) = old_overflow {
-                    self.pool.free_overflow_chain(old_head);
+                    pool.free_overflow_chain(old_head);
                 }
                 return;
             }
             Err(_) => {}
         }
 
-        let mut carry = Some(self.split_leaf(curr, key, val_slice, flags));
+        let mut carry = Some(Self::split_leaf(pool, curr, key, val_slice, flags));
 
         while let Some((sep_key, right_id)) = carry.take() {
             let parent_id = if depth == 0 {
@@ -1244,41 +1234,39 @@ impl BTree {
 
             match parent_id {
                 None => {
-                    let old_root = self.pool.root_page();
-                    let mut root_guard = self.pool.new_page(PageType::Internal);
+                    let mut root_guard = pool.new_page(PageType::Internal);
                     let new_root = root_guard.page_id();
                     {
                         let mut root_page = InternalPage::open(&mut *root_guard).unwrap();
-                        root_page.set_leftmost_child(old_root);
+                        root_page.set_leftmost_child(*root);
                         root_page
                             .insert(&sep_key, right_id)
                             .expect("fresh root always fits one key");
                     }
                     drop(root_guard);
-                    self.pool.set_root_page(new_root);
+                    *root = new_root;
                 }
                 Some(parent_id) => {
                     let res = {
-                        let mut parent =
-                            InternalPage::open(self.pool.fetch_write(parent_id)).unwrap();
+                        let mut parent = InternalPage::open(pool.fetch_write(parent_id)).unwrap();
                         parent.insert(&sep_key, right_id)
                     };
                     if res.is_err() {
-                        carry = Some(self.split_internal(parent_id, &sep_key, right_id));
+                        carry = Some(Self::split_internal(pool, parent_id, &sep_key, right_id));
                     }
                 }
             }
         }
     }
 
-    fn delete(&mut self, key: &[u8]) -> bool {
+    pub fn delete(pool: &BufferPool, root: &mut PageId, key: &[u8]) -> bool {
         let mut path = [NULL_PAGE_ID; 32];
         let mut depth = 0usize;
-        let root = self.pool.root_page();
-        let mut curr = root;
+        let original_root = *root;
+        let mut curr = original_root;
 
         loop {
-            match Page::open(self.pool.fetch_read(curr)).unwrap() {
+            match Page::open(pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
@@ -1289,9 +1277,9 @@ impl BTree {
         }
 
         let (deleted, overflow_head, keep_leaf) = {
-            let mut leaf = LeafPage::open(self.pool.fetch_write(curr)).unwrap();
+            let mut leaf = LeafPage::open(pool.fetch_write(curr)).unwrap();
             let (deleted, overflow_head) = leaf.delete(key);
-            let keep_leaf = !deleted || leaf.live_slot_count() > 0 || curr == root;
+            let keep_leaf = !deleted || leaf.live_slot_count() > 0 || curr == original_root;
             (deleted, overflow_head, keep_leaf)
         }; // write guard drops here -> pin_count == 0!
 
@@ -1299,70 +1287,71 @@ impl BTree {
             return false;
         }
         if let Some(head) = overflow_head {
-            self.pool.free_overflow_chain(head);
+            pool.free_overflow_chain(head);
         }
         if keep_leaf {
             return true;
         }
 
         let (old_prev, old_next) = {
-            let guard = self.pool.fetch_read(curr);
+            let guard = pool.fetch_read(curr);
             let hdr = PageHeader::read(&guard).unwrap();
             (hdr.previous_page, hdr.next_page)
         };
         if old_prev != NULL_PAGE_ID {
-            let mut prev_guard = self.pool.fetch_write(old_prev);
+            let mut prev_guard = pool.fetch_write(old_prev);
             PageHeader::read_mut(&mut prev_guard).unwrap().next_page = old_next;
         }
         if old_next != NULL_PAGE_ID {
-            let mut next_guard = self.pool.fetch_write(old_next);
+            let mut next_guard = pool.fetch_write(old_next);
             PageHeader::read_mut(&mut next_guard).unwrap().previous_page = old_prev;
         }
-        self.pool.free_page(curr);
+        pool.free_page(curr);
 
         let mut child = curr;
         loop {
             if depth == 0 {
-                let new_root = self.pool.new_page(PageType::Leaf).page_id();
-                self.pool.set_root_page(new_root);
+                *root = pool.new_page(PageType::Leaf).page_id();
                 return true;
             }
             depth -= 1;
             let parent_id = path[depth];
 
             let parent_had_only_this_child = {
-                let parent = InternalPage::open(self.pool.fetch_read(parent_id)).unwrap();
+                let parent = InternalPage::open(pool.fetch_read(parent_id)).unwrap();
                 parent.slot_count() == 0
             }; // read guard drops before free_page!
             if parent_had_only_this_child {
-                self.pool.free_page(parent_id);
+                pool.free_page(parent_id);
                 child = parent_id;
                 continue;
             }
 
             {
-                let mut parent = InternalPage::open(self.pool.fetch_write(parent_id)).unwrap();
+                let mut parent = InternalPage::open(pool.fetch_write(parent_id)).unwrap();
                 parent.delete_child(child);
             }
             break;
         }
 
         loop {
-            let old_root = self.pool.root_page();
-            let only_child = match Page::open(self.pool.fetch_read(old_root)).unwrap() {
+            let only_child = match Page::open(pool.fetch_read(*root)).unwrap() {
                 Page::Internal(p) if p.slot_count() == 0 => Some(p.leftmost_child()),
                 _ => None,
-            }; // read guard drops before free_page!
+            };
             let Some(c) = only_child else { break };
-            self.pool.set_root_page(c);
-            self.pool.free_page(old_root);
+            let old_root = *root;
+            *root = c;
+            pool.free_page(old_root);
         }
 
         true
     }
+}
 
+impl RawBTree {
     fn split_leaf(
-        &mut self,
+        pool: &BufferPool,
         left_id: PageId,
         new_key: &[u8],
         new_val: &[u8],
@@ -1373,7 +1362,7 @@ impl BTree {
         let mut scratch = LeafPage::open(&mut scratch_raw).unwrap();
 
         let (bias, old_prev, old_next) = {
-            let left = LeafPage::open(self.pool.fetch_read(left_id)).unwrap();
+            let left = LeafPage::open(pool.fetch_read(left_id)).unwrap();
             let hdr = left.header();
 
             let old_count = left.slot_count();
@@ -1436,10 +1425,10 @@ impl BTree {
 
         let sep_key = StackKey::from_slice(scratch.key_at(mid));
 
-        let mut right_guard = self.pool.new_page(PageType::Leaf);
+        let mut right_guard = pool.new_page(PageType::Leaf);
         let right_id = right_guard.page_id();
         {
-            let mut left_guard = self.pool.fetch_write(left_id);
+            let mut left_guard = pool.fetch_write(left_id);
 
             let mut left_hdr = PageHeader::new(PageType::Leaf);
             left_hdr.previous_page = old_prev;
@@ -1471,19 +1460,19 @@ impl BTree {
         drop(right_guard);
 
         if old_next != NULL_PAGE_ID {
-            let mut next_guard = self.pool.fetch_write(old_next);
+            let mut next_guard = pool.fetch_write(old_next);
             PageHeader::read_mut(&mut next_guard).unwrap().previous_page = right_id;
         }
 
         if let Some(old_head) = replaced_overflow {
-            self.pool.free_overflow_chain(old_head);
+            pool.free_overflow_chain(old_head);
         }
 
         (sep_key, right_id)
     }
 
     fn split_internal(
-        &mut self,
+        pool: &BufferPool,
         left_id: PageId,
         sep_key: &[u8],
         right_child: PageId,
@@ -1493,7 +1482,7 @@ impl BTree {
         let mut scratch = InternalPage::open(&mut scratch_raw).unwrap();
 
         let (bias, old_leftmost) = {
-            let left = InternalPage::open(self.pool.fetch_read(left_id)).unwrap();
+            let left = InternalPage::open(pool.fetch_read(left_id)).unwrap();
             let old_count = left.slot_count();
             let bias = if old_count > 0 && sep_key > left.key_at(old_count - 1) {
                 SplitBias::RightHeavy
@@ -1546,10 +1535,10 @@ impl BTree {
         let promoted_key = StackKey::from_slice(scratch.key_at(mid));
         let right_leftmost = scratch.child_at(mid);
 
-        let mut right_guard = self.pool.new_page(PageType::Internal);
+        let mut right_guard = pool.new_page(PageType::Internal);
         let right_id = right_guard.page_id();
         {
-            let mut left_guard = self.pool.fetch_write(left_id);
+            let mut left_guard = pool.fetch_write(left_id);
 
             let mut left_hdr = PageHeader::new(PageType::Internal);
             left_hdr.leftmost_child = old_leftmost;
@@ -1576,26 +1565,56 @@ impl BTree {
     }
 }
 
-fn bounds_as_bytes<K: AsRef<[u8]> + ?Sized>(b: Bound<&K>) -> Bound<&[u8]> {
-    match b {
-        Bound::Included(k) => Bound::Included(k.as_ref()),
-        Bound::Excluded(k) => Bound::Excluded(k.as_ref()),
-        Bound::Unbounded => Bound::Unbounded,
+impl RawBTree {
+    fn free_all(pool: &BufferPool, id: PageId) {
+        enum Work {
+            Leaf(Vec<PageId>),
+            Internal(Vec<PageId>),
+        }
+
+        let work = {
+            match Page::open(pool.fetch_read(id)).unwrap() {
+                Page::Leaf(leaf) => {
+                    let mut overflows = Vec::new();
+                    for i in 0..leaf.slot_count() {
+                        let slot = leaf.read_slot(i);
+                        if slot.flags & LeafSlot::FLAG_TOMBSTONE == 0
+                            && slot.flags & LeafSlot::FLAG_OVERFLOW != 0
+                        {
+                            overflows.push(decode_overflow_stub(leaf.val_at(i)).0);
+                        }
+                    }
+                    Work::Leaf(overflows)
+                }
+                Page::Internal(internal) => {
+                    let mut children = Vec::with_capacity(internal.slot_count() + 1);
+                    children.push(internal.leftmost_child());
+                    for i in 0..internal.slot_count() {
+                        children.push(internal.child_at(i));
+                    }
+                    Work::Internal(children)
+                }
+            }
+        }; // guard drops here -> pin_count == 0!
+
+        match work {
+            Work::Leaf(overflows) => {
+                for head in overflows {
+                    pool.free_overflow_chain(head);
+                }
+            }
+            Work::Internal(children) => {
+                for child_id in children {
+                    Self::free_all(pool, child_id);
+                }
+            }
+        }
+        pool.free_page(id);
     }
 }
 
-fn range_is_empty(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
-    match (start, end) {
-        (Bound::Included(s), Bound::Included(e)) => s > e,
-        (Bound::Included(s), Bound::Excluded(e))
-        | (Bound::Excluded(s), Bound::Included(e))
-        | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
-        _ => false,
-    }
-}
-
-impl BTree {
-    fn scan<K, R>(&self, range: R) -> BTreeScanIter<'_>
+impl RawBTree {
+    fn scan<K, R>(pool: &BufferPool, root: PageId, range: R) -> BTreeScanIter<'_>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
@@ -1605,7 +1624,7 @@ impl BTree {
 
         if range_is_empty(start, end) {
             return BTreeScanIter {
-                pool: &self.pool,
+                pool,
                 front_page: NULL_PAGE_ID,
                 front_idx: 0,
                 back_page: NULL_PAGE_ID,
@@ -1614,11 +1633,11 @@ impl BTree {
             };
         }
 
-        let (front_page, front_idx) = self.seek_start(start);
-        let (back_page, back_idx) = self.seek_end(end);
+        let (front_page, front_idx) = Self::seek_start(pool, root, start);
+        let (back_page, back_idx) = Self::seek_end(pool, root, end);
 
         BTreeScanIter {
-            pool: &self.pool,
+            pool,
             front_page,
             front_idx,
             back_page,
@@ -1627,11 +1646,11 @@ impl BTree {
         }
     }
 
-    fn seek_start(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
-        let mut curr = self.pool.root_page();
+    fn seek_start(pool: &BufferPool, root: PageId, bound: Bound<&[u8]>) -> (PageId, usize) {
+        let mut curr = root;
 
         loop {
-            match Page::open(self.pool.fetch_read(curr)).unwrap() {
+            match Page::open(pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     curr = match bound {
                         Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
@@ -1655,10 +1674,10 @@ impl BTree {
         }
     }
 
-    fn seek_end(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
-        let mut curr = self.pool.root_page();
+    fn seek_end(pool: &BufferPool, root: PageId, bound: Bound<&[u8]>) -> (PageId, usize) {
+        let mut curr = root;
         loop {
-            match Page::open(self.pool.fetch_read(curr)).unwrap() {
+            match Page::open(pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     curr = match bound {
                         Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
@@ -1687,6 +1706,70 @@ impl BTree {
                 }
             }
         }
+    }
+}
+
+struct BTree {
+    pool: BufferPool,
+}
+
+impl BTree {
+    fn open(path: impl AsRef<Path>, pool_size: usize) -> std::io::Result<Self> {
+        Ok(Self {
+            pool: BufferPool::open(path, pool_size)?,
+        })
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.pool.flush_all()
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        RawBTree::get(&self.pool, self.pool.root_page(), key)
+    }
+
+    fn insert(&mut self, key: &[u8], val: &[u8]) {
+        let old_root = self.pool.root_page();
+        let mut root = old_root;
+        RawBTree::insert(&self.pool, &mut root, key, val);
+        if root != old_root {
+            self.pool.set_root_page(root);
+        }
+    }
+    fn delete(&mut self, key: &[u8]) -> bool {
+        let old_root = self.pool.root_page();
+        let mut root = old_root;
+        let deleted = RawBTree::delete(&self.pool, &mut root, key);
+        if root != old_root {
+            self.pool.set_root_page(root);
+        }
+        deleted
+    }
+
+    fn scan<K, R>(&self, range: R) -> BTreeScanIter<'_>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
+        RawBTree::scan(&self.pool, self.pool.root_page(), range)
+    }
+}
+
+fn bounds_as_bytes<K: AsRef<[u8]> + ?Sized>(b: Bound<&K>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(k) => Bound::Included(k.as_ref()),
+        Bound::Excluded(k) => Bound::Excluded(k.as_ref()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn range_is_empty(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+    match (start, end) {
+        (Bound::Included(s), Bound::Included(e)) => s > e,
+        (Bound::Included(s), Bound::Excluded(e))
+        | (Bound::Excluded(s), Bound::Included(e))
+        | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+        _ => false,
     }
 }
 
@@ -2848,22 +2931,220 @@ mod tests {
             total
         );
     }
+
+    struct TestDb {
+        db: Option<Database>,
+        path: PathBuf,
+    }
+
+    impl TestDb {
+        fn open_with_pool(pool_size: usize) -> Self {
+            let id = NEXT_DB_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("btdb_multi_{}_{id}.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let db = Database::open(&path, pool_size).unwrap();
+            Self { db: Some(db), path }
+        }
+
+        fn reopen(&mut self, pool_size: usize) {
+            drop(self.db.take());
+            self.db = Some(Database::open(&self.path, pool_size).unwrap());
+        }
+    }
+
+    impl Deref for TestDb {
+        type Target = Database;
+        fn deref(&self) -> &Database {
+            self.db.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            drop(self.db.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn multi_table_persistence_and_secondary_index() {
+        let mut db = TestDb::open_with_pool(16);
+        let cities = ["mumbai", "delhi", "blore"];
+        let expected_mumbai: Vec<String> = (0..1_500usize)
+            .filter(|i| cities[i % 3] == "mumbai")
+            .map(|i| format!("u:{i:04}"))
+            .collect();
+
+        {
+            let mut users = db.create_table("users").expect("create users");
+            let mut users_city_idx = db.create_index("users", "city").expect("create index");
+            let mut orders = db.create_table("orders").expect("create orders");
+
+            assert!(
+                db.create_table("users").is_none(),
+                "duplicate table must fail"
+            );
+
+            for i in 0..1_500usize {
+                let pk = format!("u:{i:04}");
+                let city = cities[i % 3];
+                let row = if i % 10 == 0 {
+                    format!("{city}|user_{i:04}|{}", "x".repeat(250))
+                } else {
+                    format!("{city}|user_{i:04}")
+                };
+                users.insert(pk.as_bytes(), row.as_bytes());
+                users_city_idx.insert(format!("{city}\0{pk}").as_bytes(), b"");
+
+                orders.insert(
+                    format!("o:{i:04}").as_bytes(),
+                    format!("item_{i}_for_{pk}").as_bytes(),
+                );
+            }
+            db.flush().unwrap();
+        }
+
+        db.reopen(16);
+
+        let users = db.open_table("users").expect("open users");
+        let users_city_idx = db.open_index("users", "city").expect("open index");
+        let orders = db.open_table("orders").expect("open orders");
+
+        for i in 0..1_500usize {
+            let pk = format!("u:{i:04}");
+            let city = cities[i % 3];
+            let expected_row = if i % 10 == 0 {
+                format!("{city}|user_{i:04}|{}", "x".repeat(250))
+            } else {
+                format!("{city}|user_{i:04}")
+            };
+            assert_eq!(
+                users.get(pk.as_bytes()).as_deref(),
+                Some(expected_row.as_bytes())
+            );
+            assert_eq!(
+                orders.get(format!("o:{i:04}").as_bytes()).as_deref(),
+                Some(format!("item_{i}_for_{pk}").as_bytes())
+            );
+        }
+
+        let mumbai_pks: Vec<String> = users_city_idx
+            .scan(b"mumbai\0".as_slice()..b"mumbai\x01".as_slice())
+            .map(|(k, _)| {
+                let sep = k.iter().position(|&b| b == 0).unwrap();
+                let pk = &k[sep + 1..];
+                let row = users.get(pk).expect("indexed pk must exist in users");
+                assert!(row.starts_with(b"mumbai|"));
+                String::from_utf8(pk.to_vec()).unwrap()
+            })
+            .collect();
+
+        assert_eq!(mumbai_pks, expected_mumbai);
+    }
+
+    #[test]
+    fn multi_table_drop_reclaims_and_recycles_pages() {
+        let mut db = TestDb::open_with_pool(16);
+
+        {
+            let mut users = db.create_table("users").unwrap();
+            let mut idx = db.create_index("users", "city").unwrap();
+            let mut orders = db.create_table("orders").unwrap();
+
+            for i in 0..1_000usize {
+                let pk = format!("u:{i:04}");
+                users.insert(pk.as_bytes(), vec![0xAA; 200].as_slice());
+                idx.insert(format!("city\0{pk}").as_bytes(), b"");
+                orders.insert(format!("o:{i:04}").as_bytes(), b"order_payload");
+            }
+        }
+
+        let before = db.pool.live_pages();
+        assert!(db.drop_table("orders"));
+        assert!(!db.drop_table("orders"), "double drop must return false");
+        assert!(db.drop_btree(&Database::index_key("users", "city")));
+        assert!(db.open_table("orders").is_none());
+
+        let after = db.pool.live_pages();
+        assert!(
+            after < before,
+            "expected live_pages to shrink: {before} -> {after}"
+        );
+
+        // New table must recycle freed pages without extending the file
+        let total_pages_before = db.pool.page_count();
+        {
+            let mut logs = db.create_table("logs").unwrap();
+            for i in 0..200usize {
+                logs.insert(format!("l:{i:04}").as_bytes(), b"log_entry");
+            }
+        }
+        assert_eq!(db.pool.page_count(), total_pages_before);
+
+        assert!(db.drop_table("users"));
+        assert!(db.drop_table("logs"));
+        db.flush().unwrap();
+
+        db.reopen(16);
+        assert_eq!(
+            db.pool.live_pages(),
+            1,
+            "expected only empty catalog root leaf"
+        );
+    }
+
+    #[test]
+    fn multi_table_shared_handles_stay_synced_across_root_splits() {
+        let db = TestDb::open_with_pool(16);
+        let mut h1 = db.create_table("items").unwrap();
+        let h2 = db.open_table("items").unwrap();
+
+        for i in 0..1_000usize {
+            let k = i.to_be_bytes();
+            h1.insert(&k, &k);
+        }
+
+        // h2 must see all keys even after h1 triggered multiple root splits
+        for i in 0..1_000usize {
+            let k = i.to_be_bytes();
+            assert_eq!(h2.get(&k).as_deref(), Some(k.as_slice()));
+        }
+    }
 }
 
 fn main() -> std::io::Result<()> {
+    // Run 1: Open (or create) data.db and write to a "users" table
     {
-        let mut tree = BTree::open("data.db", 1024)?;
-        tree.insert(b"user:1", b"Alice");
-        tree.insert(b"user:2", b"Bob");
-        tree.flush()?;
+        let db = Database::open("data.db", 1024)?;
+        let mut users = db
+            .open_table("users")
+            .unwrap_or_else(|| db.create_table("users").unwrap());
+
+        users.insert(b"u:1", b"Alice");
+        users.insert(b"u:2", b"Bob");
+        db.flush()?;
     }
 
+    // Run 2: Reopen data.db and read back from disk
     {
-        let tree = BTree::open("data.db", 1024)?;
-        println!("user:1 = {:?}", tree.get(b"user:1").map(|v| String::from_utf8_lossy(&v).into_owned()));
-        for (k, v) in tree.scan::<[u8], _>(..) {
-            println!("{:?} => {:?}", String::from_utf8_lossy(&k), String::from_utf8_lossy(&v));
+        let db = Database::open("data.db", 1024)?;
+        let users = db.open_table("users").expect("users table should exist");
+
+        println!(
+            "u:1 => {:?}",
+            users
+                .get(b"u:1")
+                .map(|v| String::from_utf8_lossy(&v).into_owned())
+        );
+        for (k, v) in users.scan::<[u8], _>(..) {
+            println!(
+                "  {} => {}",
+                String::from_utf8_lossy(&k),
+                String::from_utf8_lossy(&v)
+            );
         }
     }
+
     Ok(())
 }

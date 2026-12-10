@@ -165,7 +165,7 @@ impl BufferPool {
         st.meta_dirty = true;
     }
 
-    fn page_count(&self) -> u32 {
+    pub(crate) fn page_count(&self) -> u32 {
         self.state.borrow().meta.page_count
     }
 
