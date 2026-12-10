@@ -870,8 +870,6 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
     }
 
     fn insert(&mut self, key: &[u8], right_child: PageId) -> Result<(), PageError> {
-        let mut header = self.header();
-
         let needed = SLOT_SIZE + key.len();
         if self.free_space() < needed {
             self.compact();
@@ -879,6 +877,8 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
                 return Err(PageError::PageFull);
             }
         }
+
+        let mut header = self.header();
 
         let insert_idx = match self.binary_search(key) {
             Ok(_) => panic!("duplicate separator key in internal page"),
@@ -2421,6 +2421,149 @@ mod tests {
         assert_eq!(tree.scan(hi..lo).rev().count(), 0);
         assert_eq!(tree.scan(lo..lo).rev().count(), 0);
         assert_eq!(tree.scan(lo..=lo).rev().count(), 1);
+    }
+
+    #[test]
+    fn internal_insert_after_compaction_keeps_page_consistent() {
+        let mut raw = RawPage::<PAGE_SIZE>::new();
+        PageHeader::new(PageType::Internal).write(&mut raw);
+        let mut page = InternalPage::open(&mut raw).unwrap();
+        page.set_leftmost_child(100);
+
+        page.insert(&[1u8; 20], 1).unwrap();
+        page.insert(&[2u8; 20], 2).unwrap();
+        page.insert(&[3u8; 20], 3).unwrap();
+        page.delete_slot(1); // 20 bytes of unreclaimed garbage
+        page.insert(&[4u8; 25], 4).unwrap(); // needs 33 > 28 -> must compact first
+
+        let hdr = page.header();
+        assert!(
+            hdr.free_start <= hdr.free_end,
+            "free_start {} > free_end {}",
+            hdr.free_start,
+            hdr.free_end
+        );
+        assert_eq!(page.slot_count(), 3);
+        assert_eq!(page.key_at(0), &[1u8; 20][..]);
+        assert_eq!(page.key_at(1), &[3u8; 20][..]);
+        assert_eq!(page.key_at(2), &[4u8; 25][..]);
+        assert_eq!(page.child_at(2), 4);
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. BTree::delete collapses a parent that is left with one child by
+    //    splicing that child into the grandparent. That moves a whole subtree
+    //    up one level, so leaves end up at different depths (which
+    //    verify_invariants asserts against). Checking after EVERY delete
+    //    catches it; your delete-everything stage only verified at the end,
+    //    when the tree was already empty.
+    // ---------------------------------------------------------------------
+    #[test]
+    fn tree_stays_balanced_while_deleting_in_random_order() {
+        let (mut tree, mut oracle) = new_pair();
+        for i in 0usize..1_500 {
+            let key = i.to_be_bytes();
+            tree.insert(&key, &key);
+            oracle.insert(key.to_vec(), key.to_vec());
+        }
+        tree.verify_invariants();
+
+        let mut keys: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+        let mut rng = XorShift::new(7u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for i in (1..keys.len()).rev() {
+            let j = rng.next_u64() as usize % (i + 1);
+            keys.swap(i, j);
+        }
+
+        for (n, k) in keys.iter().enumerate() {
+            assert!(tree.delete(k));
+            oracle.remove(k);
+            tree.verify_invariants(); // expect "unbalanced B+Tree leaf depth" today
+            if n % 50 == 0 {
+                assert_matches_oracle(&tree, &oracle);
+            }
+        }
+        assert_eq!(tree.arena.live_pages(), 1);
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Chaos test whose keys RECUR.
+    //
+    //    In the original chaos loop every key gets fresh random tail bytes, so
+    //    a delete or an overwrite practically never hits an existing key
+    //    (get/delete are almost always miss == miss). Here the tail is a pure
+    //    function of key_num, so ~9,000 distinct keys are hit over and over.
+    //    Different `variant`s give keys that are prefixes of each other.
+    // ---------------------------------------------------------------------
+    fn recurring_key(rng: &mut XorShift) -> Vec<u8> {
+        let key_num = (rng.next_u64() % 3_000) as u32;
+        let variant = rng.next_u64() % 3;
+        let key_len = 4 + ((key_num as u64 + variant * 7) as usize % (MAX_KEY_SIZE - 3));
+        let mut key = vec![0u8; key_len];
+        key[..4].copy_from_slice(&key_num.to_be_bytes());
+        for (i, b) in key[4..].iter_mut().enumerate() {
+            *b = (key_num as u8).wrapping_mul(31).wrapping_add(i as u8);
+        }
+        key
+    }
+
+    fn run_recurring_chaos(
+        tree: &mut BTree,
+        oracle: &mut Oracle,
+        rng: &mut XorShift,
+        steps: usize,
+    ) {
+        for step in 0..steps {
+            let key = recurring_key(rng);
+            let op = rng.next_u64() % 10;
+
+            if op < 5 {
+                let val_len = match rng.next_u64() % 5 {
+                    0 => 0,
+                    1 => (rng.next_u64() as usize) % (MAX_INLINE_VAL_SIZE + 1),
+                    2 => MAX_INLINE_VAL_SIZE + 1 + (rng.next_u64() as usize % 400),
+                    _ => 8 + (rng.next_u64() as usize % 24),
+                };
+                let val = vec![(rng.next_u64() & 0xFF) as u8; val_len];
+                tree.insert(&key, &val);
+                oracle.insert(key, val);
+            } else if op < 8 {
+                assert_eq!(
+                    tree.delete(&key),
+                    oracle.remove(&key).is_some(),
+                    "delete mismatch at step {step}"
+                );
+            } else {
+                assert_eq!(
+                    tree.get(&key).as_deref(),
+                    oracle.get(&key).map(Vec::as_slice),
+                    "get mismatch at step {step}"
+                );
+            }
+
+            if step % 500 == 499 {
+                tree.verify_invariants();
+            }
+        }
+        assert_matches_oracle(tree, oracle);
+    }
+
+    #[test]
+    fn recurring_key_chaos_across_many_seeds() {
+        for seed in 1u64..=16 {
+            let (mut tree, mut oracle) = new_pair();
+            let mut rng = XorShift::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            run_recurring_chaos(&mut tree, &mut oracle, &mut rng, 20_000);
+
+            // Then drain everything and make sure nothing leaks.
+            let keys: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+            for k in &keys {
+                assert!(tree.delete(k), "seed {seed}");
+                oracle.remove(k);
+            }
+            tree.verify_invariants();
+            assert_eq!(tree.arena.live_pages(), 1, "leak with seed {seed}");
+        }
     }
 }
 
