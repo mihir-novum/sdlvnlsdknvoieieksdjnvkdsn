@@ -917,6 +917,23 @@ impl Deref for StackKey {
     }
 }
 
+#[derive(Copy, Clone)]
+enum SplitBias {
+    Balanced,   // 50 / 50
+    RightHeavy, // ~90% Left, ~10% Right (sequential append)
+    LeftHeavy,  // ~10% Left, ~90% Right (reverse prepend)
+}
+
+impl SplitBias {
+    fn target_left_bytes(self, total_bytes: usize) -> usize {
+        match self {
+            SplitBias::Balanced => total_bytes / 2,
+            SplitBias::RightHeavy => (total_bytes * 9) / 10,
+            SplitBias::LeftHeavy => total_bytes / 10,
+        }
+    }
+}
+
 struct BTree {
     arena: PageArena,
     root: PageId,
@@ -1115,9 +1132,19 @@ impl BTree {
         PageHeader::with_capacity(PageType::Leaf, SCRATCH_SIZE).write(&mut scratch_raw);
         let mut scratch = LeafPage::open(&mut scratch_raw).unwrap();
 
-        let (old_prev, old_next) = {
+        let (bias, old_prev, old_next) = {
             let left = LeafPage::open(self.arena.get(left_id)).unwrap();
             let hdr = left.header();
+
+            let old_count = left.slot_count();
+            let bias = if old_count > 0 && new_key > left.key_at(old_count - 1) {
+                SplitBias::RightHeavy
+            } else if old_count > 0 && new_key < left.key_at(0) {
+                SplitBias::LeftHeavy
+            } else {
+                SplitBias::Balanced
+            };
+
             for i in 0..left.slot_count() {
                 if left.read_slot(i).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
                     continue;
@@ -1127,7 +1154,7 @@ impl BTree {
                     .insert(left.key_at(i), left.val_at(i))
                     .expect("scratch page always fits");
             }
-            (hdr.previous_page, hdr.next_page)
+            (bias, hdr.previous_page, hdr.next_page)
         };
         scratch
             .insert(new_key, new_val)
@@ -1141,7 +1168,7 @@ impl BTree {
             })
             .sum();
         let usable = PAGE_SIZE - PAGE_HEADER_SIZE;
-        let half = total_bytes / 2;
+        let target_left = bias.target_left_bytes(total_bytes);
         let mut left_bytes = 0;
         let mut mid = 1;
         for i in 0..count {
@@ -1150,7 +1177,8 @@ impl BTree {
             let right_bytes = total_bytes - left_bytes;
 
             if i >= 1
-                && (left_bytes + sz > usable || (left_bytes + sz > half && right_bytes <= usable))
+                && (left_bytes + sz > usable
+                    || (left_bytes + sz > target_left && right_bytes <= usable))
             {
                 mid = i;
                 break;
@@ -1215,14 +1243,23 @@ impl BTree {
         PageHeader::with_capacity(PageType::Internal, SCRATCH_SIZE).write(&mut scratch_raw);
         let mut scratch = InternalPage::open(&mut scratch_raw).unwrap();
 
-        let old_leftmost = {
+        let (bias, old_leftmost) = {
             let left = InternalPage::open(self.arena.get(left_id)).unwrap();
+            let old_count = left.slot_count();
+            let bias = if old_count > 0 && sep_key > left.key_at(old_count - 1) {
+                SplitBias::RightHeavy
+            } else if old_count > 0 && sep_key < left.key_at(0) {
+                SplitBias::LeftHeavy
+            } else {
+                SplitBias::Balanced
+            };
+
             for i in 0..left.slot_count() {
                 scratch
                     .insert(left.key_at(i), left.child_at(i))
                     .expect("scratch internal page always fits");
             }
-            left.leftmost_child()
+            (bias, left.leftmost_child())
         };
         scratch
             .insert(sep_key, right_child)
@@ -1234,7 +1271,7 @@ impl BTree {
         let total_bytes: usize = (0..count)
             .map(|i| SLOT_SIZE + scratch.read_slot(i).key_len as usize)
             .sum();
-        let half = total_bytes / 2;
+        let target_left = bias.target_left_bytes(total_bytes);
         let max_mid = count.saturating_sub(2).max(1);
         let usable = PAGE_SIZE - PAGE_HEADER_SIZE;
         let mut left_bytes = 0;
@@ -1243,12 +1280,9 @@ impl BTree {
             let sz = SLOT_SIZE + scratch.read_slot(i).key_len as usize;
             let right_bytes = total_bytes - left_bytes - sz;
             if i >= 1
-                && (left_bytes + sz > usable || (left_bytes + sz > half && right_bytes <= usable))
+                && (left_bytes + sz > usable
+                    || (left_bytes + sz > target_left && right_bytes <= usable))
             {
-                mid = i;
-                break;
-            }
-            if i >= 1 && left_bytes + sz > half {
                 mid = i;
                 break;
             }
