@@ -1,14 +1,15 @@
-mod pod;
 mod disk;
+mod pod;
 mod pool;
 
 use crate::pod::{
     Pod, pod_from_bytes, pod_from_bytes_mut, pod_slice_from_bytes, pod_slice_from_bytes_mut,
 };
-use std::borrow::Cow;
+use crate::pool::{BufferPool, PageReadGuard};
 use std::cmp::Ordering;
 use std::collections::{Bound, HashSet};
 use std::ops::{Deref, DerefMut, RangeBounds};
+use std::path::Path;
 
 type PageId = u32;
 
@@ -75,11 +76,7 @@ fn branchless_lower_bound_head<S: HasKeyHead>(slots: &[S], target_head: u32) -> 
     while len > 1 {
         let half = len / 2;
         let mid = base + half;
-        base = std::hint::select_unpredictable(
-            slots[mid].key_head() < target_head,
-            mid,
-            base,
-        );
+        base = std::hint::select_unpredictable(slots[mid].key_head() < target_head, mid, base);
         len -= half;
     }
     base + usize::from(slots[base].key_head() < target_head)
@@ -121,7 +118,7 @@ fn branchless_binary_search<S: HasKeyHead>(
 
 #[derive(Debug, Clone, Copy)]
 #[repr(align(64))]
-struct RawPage<const CAP: usize = PAGE_SIZE>([u8; CAP]);
+pub struct RawPage<const CAP: usize = PAGE_SIZE>([u8; CAP]);
 
 impl<const CAP: usize> RawPage<CAP> {
     fn new() -> Self {
@@ -433,17 +430,14 @@ enum LeafVal<'a> {
     Overflow { head: PageId, total_len: usize },
 }
 
-impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
-    fn into_val_ref(self, key: &[u8]) -> Option<LeafVal<'a>> {
+impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
+    fn get_val_ref(&self, key: &[u8]) -> Option<LeafVal<'_>> {
         let idx = self.binary_search(key).ok()?;
         let slot = self.read_slot(idx);
         if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
             return None;
         }
-        let start = slot.offset as usize + slot.key_len as usize;
-        let end = start + slot.val_len as usize;
-        let slice = &(self.0).0[start..end];
-
+        let slice = self.val_at(idx);
         if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
             let (head, total_len) = decode_overflow_stub(slice);
             Some(LeafVal::Overflow { head, total_len })
@@ -452,15 +446,10 @@ impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
         }
     }
 
-    fn into_entry_ref(self, idx: usize) -> (&'a [u8], LeafVal<'a>) {
+    fn entry_ref(&self, idx: usize) -> (&[u8], LeafVal<'_>) {
         let slot = self.read_slot(idx);
-        let k_start = slot.offset as usize;
-        let k_end = k_start + slot.key_len as usize;
-        let v_end = k_end + slot.val_len as usize;
-        let bytes = &(self.0).0;
-        let key = &bytes[k_start..k_end];
-        let val_slice = &bytes[k_end..v_end];
-
+        let key = self.key_at(idx);
+        let val_slice = self.val_at(idx);
         let val = if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
             let (head, total_len) = decode_overflow_stub(val_slice);
             LeafVal::Overflow { head, total_len }
@@ -1110,7 +1099,6 @@ const _: () = assert!(PAGE_HEADER_SIZE % align_of::<LeafSlot>() == 0);
 const _: () = assert!(PAGE_HEADER_SIZE % align_of::<InternalSlot>() == 0);
 const _: () = assert!(size_of::<MetaPage>() == 24);
 
-
 struct StackKey {
     buf: [u8; PAGE_SIZE],
     len: u16,
@@ -1156,28 +1144,41 @@ impl SplitBias {
 }
 
 struct BTree {
-    arena: PageArena,
-    root: PageId,
+    pool: BufferPool,
 }
 
 impl BTree {
-    fn new() -> Self {
-        let mut arena = PageArena::new();
-        let root = arena.alloc(PageType::Leaf);
-
-        Self { arena, root }
+    fn open(path: impl AsRef<Path>, pool_size: usize) -> std::io::Result<Self> {
+        Ok(Self {
+            pool: BufferPool::open(path, pool_size)?,
+        })
     }
 
-    fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
-        let mut curr = self.root;
+    fn flush(&self) -> std::io::Result<()> {
+        self.pool.flush_all()
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut curr = self.pool.root_page();
         loop {
-            match Page::open(self.arena.get(curr)).unwrap() {
+            match Page::open(self.pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => curr = internal.lookup_child(key),
                 Page::Leaf(leaf) => {
-                    return leaf.into_val_ref(key).map(|v| match v {
-                        LeafVal::Inline(slice) => Cow::Borrowed(slice),
+                    enum Extracted {
+                        Inline(Vec<u8>),
+                        Overflow { head: PageId, total_len: usize },
+                    }
+                    let extracted = leaf.get_val_ref(key).map(|v| match v {
+                        LeafVal::Inline(slice) => Extracted::Inline(slice.to_vec()),
                         LeafVal::Overflow { head, total_len } => {
-                            Cow::Owned(self.arena.read_overflow_chain(head, total_len))
+                            Extracted::Overflow { head, total_len }
+                        }
+                    });
+                    // Guard drops here before reading overflow chain!
+                    return extracted.map(|e| match e {
+                        Extracted::Inline(v) => v,
+                        Extracted::Overflow { head, total_len } => {
+                            self.pool.read_overflow_chain(head, total_len)
                         }
                     });
                 }
@@ -1193,7 +1194,7 @@ impl BTree {
 
         let mut stub_buf = [0u8; OVERFLOW_STUB_SIZE];
         let (val_slice, flags): (&[u8], u8) = if val.len() > MAX_INLINE_VAL_SIZE {
-            let head = self.arena.alloc_overflow_chain(val);
+            let head = self.pool.alloc_overflow_chain(val);
             stub_buf = encode_overflow_stub(head, val.len());
             (&stub_buf, LeafSlot::FLAG_OVERFLOW)
         } else {
@@ -1202,25 +1203,33 @@ impl BTree {
 
         let mut path = [NULL_PAGE_ID; 32];
         let mut depth = 0usize;
-        let mut curr = self.root;
+        let mut curr = self.pool.root_page();
 
         loop {
-            match Page::open(self.arena.get_mut(curr)).unwrap() {
+            match Page::open(self.pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
                     curr = internal.lookup_child(key);
                 }
-                Page::Leaf(mut leaf) => match leaf.insert_with_flags(key, val_slice, flags) {
-                    Ok(old_overflow) => {
-                        if let Some(old_head) = old_overflow {
-                            self.arena.free_overflow_chain(old_head);
-                        }
-                        return;
-                    }
-                    Err(_) => break,
-                },
+                Page::Leaf(_) => break,
             }
+        }
+
+        // Now upgrade ONLY the target leaf to a write guard!
+        let inserted = {
+            let mut leaf = LeafPage::open(self.pool.fetch_write(curr)).unwrap();
+            leaf.insert_with_flags(key, val_slice, flags)
+        }; // write guard drops immediately!
+
+        match inserted {
+            Ok(old_overflow) => {
+                if let Some(old_head) = old_overflow {
+                    self.pool.free_overflow_chain(old_head);
+                }
+                return;
+            }
+            Err(_) => {}
         }
 
         let mut carry = Some(self.split_leaf(curr, key, val_slice, flags));
@@ -1235,17 +1244,26 @@ impl BTree {
 
             match parent_id {
                 None => {
-                    let new_root = self.arena.alloc(PageType::Internal);
-                    let mut root_page = InternalPage::open(self.arena.get_mut(new_root)).unwrap();
-                    root_page.set_leftmost_child(self.root);
-                    root_page
-                        .insert(&sep_key, right_id)
-                        .expect("fresh root always fits one key");
-                    self.root = new_root;
+                    let old_root = self.pool.root_page();
+                    let mut root_guard = self.pool.new_page(PageType::Internal);
+                    let new_root = root_guard.page_id();
+                    {
+                        let mut root_page = InternalPage::open(&mut *root_guard).unwrap();
+                        root_page.set_leftmost_child(old_root);
+                        root_page
+                            .insert(&sep_key, right_id)
+                            .expect("fresh root always fits one key");
+                    }
+                    drop(root_guard);
+                    self.pool.set_root_page(new_root);
                 }
                 Some(parent_id) => {
-                    let mut parent = InternalPage::open(self.arena.get_mut(parent_id)).unwrap();
-                    if parent.insert(&sep_key, right_id).is_err() {
+                    let res = {
+                        let mut parent =
+                            InternalPage::open(self.pool.fetch_write(parent_id)).unwrap();
+                        parent.insert(&sep_key, right_id)
+                    };
+                    if res.is_err() {
                         carry = Some(self.split_internal(parent_id, &sep_key, right_id));
                     }
                 }
@@ -1256,85 +1274,88 @@ impl BTree {
     fn delete(&mut self, key: &[u8]) -> bool {
         let mut path = [NULL_PAGE_ID; 32];
         let mut depth = 0usize;
-        let mut curr = self.root;
+        let root = self.pool.root_page();
+        let mut curr = root;
 
         loop {
-            match Page::open(self.arena.get_mut(curr)).unwrap() {
+            match Page::open(self.pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
                     curr = internal.lookup_child(key);
                 }
-                Page::Leaf(mut leaf) => {
-                    let (deleted, overflow_head) = leaf.delete(key);
-                    if !deleted {
-                        return false;
-                    }
-
-                    let keep_leaf = leaf.live_slot_count() > 0 || curr == self.root;
-
-                    if let Some(head) = overflow_head {
-                        self.arena.free_overflow_chain(head);
-                    }
-
-                    if keep_leaf {
-                        return true;
-                    }
-                    break;
-                }
+                Page::Leaf(_) => break,
             }
         }
 
+        let (deleted, overflow_head, keep_leaf) = {
+            let mut leaf = LeafPage::open(self.pool.fetch_write(curr)).unwrap();
+            let (deleted, overflow_head) = leaf.delete(key);
+            let keep_leaf = !deleted || leaf.live_slot_count() > 0 || curr == root;
+            (deleted, overflow_head, keep_leaf)
+        }; // write guard drops here -> pin_count == 0!
+
+        if !deleted {
+            return false;
+        }
+        if let Some(head) = overflow_head {
+            self.pool.free_overflow_chain(head);
+        }
+        if keep_leaf {
+            return true;
+        }
+
         let (old_prev, old_next) = {
-            let hdr = PageHeader::read(self.arena.get(curr)).unwrap();
+            let guard = self.pool.fetch_read(curr);
+            let hdr = PageHeader::read(&guard).unwrap();
             (hdr.previous_page, hdr.next_page)
         };
         if old_prev != NULL_PAGE_ID {
-            PageHeader::read_mut(self.arena.get_mut(old_prev))
-                .unwrap()
-                .next_page = old_next;
+            let mut prev_guard = self.pool.fetch_write(old_prev);
+            PageHeader::read_mut(&mut prev_guard).unwrap().next_page = old_next;
         }
         if old_next != NULL_PAGE_ID {
-            PageHeader::read_mut(self.arena.get_mut(old_next))
-                .unwrap()
-                .previous_page = old_prev;
+            let mut next_guard = self.pool.fetch_write(old_next);
+            PageHeader::read_mut(&mut next_guard).unwrap().previous_page = old_prev;
         }
-        self.arena.free(curr);
+        self.pool.free_page(curr);
 
         let mut child = curr;
         loop {
             if depth == 0 {
-                self.root = self.arena.alloc(PageType::Leaf);
+                let new_root = self.pool.new_page(PageType::Leaf).page_id();
+                self.pool.set_root_page(new_root);
                 return true;
             }
             depth -= 1;
             let parent_id = path[depth];
 
             let parent_had_only_this_child = {
-                let parent = InternalPage::open(self.arena.get(parent_id)).unwrap();
+                let parent = InternalPage::open(self.pool.fetch_read(parent_id)).unwrap();
                 parent.slot_count() == 0
-            };
+            }; // read guard drops before free_page!
             if parent_had_only_this_child {
-                self.arena.free(parent_id);
+                self.pool.free_page(parent_id);
                 child = parent_id;
                 continue;
             }
 
-            InternalPage::open(self.arena.get_mut(parent_id))
-                .unwrap()
-                .delete_child(child);
+            {
+                let mut parent = InternalPage::open(self.pool.fetch_write(parent_id)).unwrap();
+                parent.delete_child(child);
+            }
             break;
         }
 
         loop {
-            let only_child = match Page::open(self.arena.get(self.root)).unwrap() {
+            let old_root = self.pool.root_page();
+            let only_child = match Page::open(self.pool.fetch_read(old_root)).unwrap() {
                 Page::Internal(p) if p.slot_count() == 0 => Some(p.leftmost_child()),
                 _ => None,
-            };
+            }; // read guard drops before free_page!
             let Some(c) = only_child else { break };
-            let old_root = self.root;
-            self.root = c;
-            self.arena.free(old_root);
+            self.pool.set_root_page(c);
+            self.pool.free_page(old_root);
         }
 
         true
@@ -1352,7 +1373,7 @@ impl BTree {
         let mut scratch = LeafPage::open(&mut scratch_raw).unwrap();
 
         let (bias, old_prev, old_next) = {
-            let left = LeafPage::open(self.arena.get(left_id)).unwrap();
+            let left = LeafPage::open(self.pool.fetch_read(left_id)).unwrap();
             let hdr = left.header();
 
             let old_count = left.slot_count();
@@ -1415,46 +1436,47 @@ impl BTree {
 
         let sep_key = StackKey::from_slice(scratch.key_at(mid));
 
-        let right_id = self.arena.alloc(PageType::Leaf);
+        let mut right_guard = self.pool.new_page(PageType::Leaf);
+        let right_id = right_guard.page_id();
         {
-            let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
+            let mut left_guard = self.pool.fetch_write(left_id);
 
             let mut left_hdr = PageHeader::new(PageType::Leaf);
             left_hdr.previous_page = old_prev;
             left_hdr.next_page = right_id;
             #[cfg(debug_assertions)]
-            left_raw.0.fill(0);
-            left_hdr.write(left_raw);
+            left_guard.0.fill(0);
+            left_hdr.write(&mut left_guard);
 
             let mut right_hdr = PageHeader::new(PageType::Leaf);
             right_hdr.previous_page = left_id;
             right_hdr.next_page = old_next;
-            right_hdr.write(right_raw);
+            right_hdr.write(&mut right_guard);
 
-            let mut left = LeafPage::open(left_raw).unwrap();
+            let mut left = LeafPage::open(&mut *left_guard).unwrap();
             for i in 0..mid {
                 let slot = scratch.read_slot(i);
                 left.insert_with_flags(scratch.key_at(i), scratch.val_at(i), slot.flags)
                     .expect("left half must fit");
             }
 
-            let mut right = LeafPage::open(right_raw).unwrap();
+            let mut right = LeafPage::open(&mut *right_guard).unwrap();
             for i in mid..count {
                 let slot = scratch.read_slot(i);
                 right
                     .insert_with_flags(scratch.key_at(i), scratch.val_at(i), slot.flags)
                     .expect("right half must fit");
             }
-        }
+        } // both guards drop here before touching old_next or overflow chain!
+        drop(right_guard);
 
         if old_next != NULL_PAGE_ID {
-            PageHeader::read_mut(self.arena.get_mut(old_next))
-                .unwrap()
-                .previous_page = right_id;
+            let mut next_guard = self.pool.fetch_write(old_next);
+            PageHeader::read_mut(&mut next_guard).unwrap().previous_page = right_id;
         }
 
         if let Some(old_head) = replaced_overflow {
-            self.arena.free_overflow_chain(old_head);
+            self.pool.free_overflow_chain(old_head);
         }
 
         (sep_key, right_id)
@@ -1471,7 +1493,7 @@ impl BTree {
         let mut scratch = InternalPage::open(&mut scratch_raw).unwrap();
 
         let (bias, old_leftmost) = {
-            let left = InternalPage::open(self.arena.get(left_id)).unwrap();
+            let left = InternalPage::open(self.pool.fetch_read(left_id)).unwrap();
             let old_count = left.slot_count();
             let bias = if old_count > 0 && sep_key > left.key_at(old_count - 1) {
                 SplitBias::RightHeavy
@@ -1481,7 +1503,7 @@ impl BTree {
                 SplitBias::Balanced
             };
 
-            for i in 0..left.slot_count() {
+            for i in 0..old_count {
                 scratch
                     .insert(left.key_at(i), left.child_at(i))
                     .expect("scratch internal page always fits");
@@ -1524,23 +1546,24 @@ impl BTree {
         let promoted_key = StackKey::from_slice(scratch.key_at(mid));
         let right_leftmost = scratch.child_at(mid);
 
-        let right_id = self.arena.alloc(PageType::Internal);
+        let mut right_guard = self.pool.new_page(PageType::Internal);
+        let right_id = right_guard.page_id();
         {
-            let (left_raw, right_raw) = self.arena.get_two_mut(left_id, right_id);
+            let mut left_guard = self.pool.fetch_write(left_id);
 
             let mut left_hdr = PageHeader::new(PageType::Internal);
             left_hdr.leftmost_child = old_leftmost;
             #[cfg(debug_assertions)]
-            left_raw.0.fill(0);
-            left_hdr.write(left_raw);
+            left_guard.0.fill(0);
+            left_hdr.write(&mut left_guard);
 
-            let mut left = InternalPage::open(left_raw).unwrap();
+            let mut left = InternalPage::open(&mut *left_guard).unwrap();
             for i in 0..mid {
                 left.insert(scratch.key_at(i), scratch.child_at(i))
                     .expect("left internal half must fit");
             }
 
-            let mut right = InternalPage::open(right_raw).unwrap();
+            let mut right = InternalPage::open(&mut *right_guard).unwrap();
             right.set_leftmost_child(right_leftmost);
             for i in (mid + 1)..count {
                 right
@@ -1582,10 +1605,10 @@ impl BTree {
 
         if range_is_empty(start, end) {
             return BTreeScanIter {
-                arena: &self.arena,
-                front_page: self.root,
+                pool: &self.pool,
+                front_page: NULL_PAGE_ID,
                 front_idx: 0,
-                back_page: self.root,
+                back_page: NULL_PAGE_ID,
                 back_idx: 0,
                 done: true,
             };
@@ -1595,7 +1618,7 @@ impl BTree {
         let (back_page, back_idx) = self.seek_end(end);
 
         BTreeScanIter {
-            arena: &self.arena,
+            pool: &self.pool,
             front_page,
             front_idx,
             back_page,
@@ -1605,9 +1628,10 @@ impl BTree {
     }
 
     fn seek_start(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
-        let mut curr = self.root;
+        let mut curr = self.pool.root_page();
+
         loop {
-            match Page::open(self.arena.get(curr)).unwrap() {
+            match Page::open(self.pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     curr = match bound {
                         Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
@@ -1632,9 +1656,9 @@ impl BTree {
     }
 
     fn seek_end(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
-        let mut curr = self.root;
+        let mut curr = self.pool.root_page();
         loop {
-            match Page::open(self.arena.get(curr)).unwrap() {
+            match Page::open(self.pool.fetch_read(curr)).unwrap() {
                 Page::Internal(internal) => {
                     curr = match bound {
                         Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
@@ -1671,11 +1695,12 @@ impl BTree {
         let mut visited = HashSet::new();
         let mut dfs_leaves = Vec::new();
         let mut leaf_depth = None;
+        let root = self.pool.root_page();
 
         Self::verify_node(
-            &self.arena,
-            self.root,
-            self.root,
+            &self.pool,
+            root,
+            root,
             0,
             None,
             None,
@@ -1684,6 +1709,7 @@ impl BTree {
             &mut visited,
         );
 
+        // 1. Verify doubly-linked leaf chain matches DFS leaf order
         assert!(!dfs_leaves.is_empty(), "tree must have at least one leaf");
         let mut chain = Vec::with_capacity(dfs_leaves.len());
         let mut curr = dfs_leaves[0];
@@ -1693,41 +1719,60 @@ impl BTree {
                 chain.len() < dfs_leaves.len(),
                 "cycle in leaf next_page chain"
             );
-            let leaf = LeafPage::open(self.arena.get(curr)).unwrap();
-            let hdr = leaf.header();
-            assert_eq!(
-                hdr.previous_page, prev,
-                "broken previous_page on leaf {curr}"
-            );
+            let (hdr_prev, hdr_next) = {
+                let leaf = LeafPage::open(self.pool.fetch_read(curr)).unwrap();
+                let hdr = leaf.header();
+                (hdr.previous_page, hdr.next_page)
+            };
+            assert_eq!(hdr_prev, prev, "broken previous_page on leaf {curr}");
             chain.push(curr);
             prev = curr;
-            curr = hdr.next_page;
+            curr = hdr_next;
         }
         assert_eq!(chain, dfs_leaves, "leaf chain does not match tree leaves");
 
-        let freelist_set: HashSet<PageId> = self.arena.freelist.iter().copied().collect();
-        assert_eq!(
-            freelist_set.len(),
-            self.arena.freelist.len(),
-            "duplicate PageId in freelist"
-        );
+        // 2. Walk persistent disk freelist
+        let (free_head, page_count) = {
+            let st = self.pool.state.borrow();
+            (st.meta.free_head, st.meta.page_count as usize)
+        };
+        let mut freelist_set = HashSet::new();
+        let mut f_curr = free_head;
+        while f_curr != NULL_PAGE_ID {
+            assert!(
+                freelist_set.insert(f_curr),
+                "cycle in disk freelist at {f_curr}"
+            );
+            let next = {
+                let guard = self.pool.fetch_read(f_curr);
+                let hdr = PageHeader::read(&guard).unwrap();
+                assert_eq!(
+                    hdr.page_type(),
+                    PageType::Free,
+                    "non-Free page {f_curr} in freelist"
+                );
+                hdr.next_page
+            };
+            f_curr = next;
+        }
+
+        // 3. Ironclad accounting: Page 0 (MetaPage) + live tree/overflow + freelist == page_count
         assert!(
             visited.is_disjoint(&freelist_set),
             "page is both live in tree and in freelist"
         );
         assert_eq!(
-            visited.len() + freelist_set.len(),
-            self.arena.pages.len(),
-            "page leak detected: visited={} freelist={} total={}",
+            1 + visited.len() + freelist_set.len(),
+            page_count,
+            "page leak detected: meta=1 visited={} freelist={} total={}",
             visited.len(),
             freelist_set.len(),
-            self.arena.pages.len()
+            page_count
         );
-        assert_eq!(visited.len(), self.arena.live_pages());
     }
 
     fn verify_node(
-        arena: &PageArena,
+        pool: &BufferPool,
         root_id: PageId,
         id: PageId,
         depth: usize,
@@ -1742,139 +1787,164 @@ impl BTree {
             "cycle or shared child pointer at page {id}"
         );
 
-        match Page::open(arena.get(id)).unwrap() {
-            Page::Leaf(leaf) => {
-                match *leaf_depth {
-                    None => *leaf_depth = Some(depth),
-                    Some(d) => assert_eq!(depth, d, "unbalanced B+Tree leaf depth at {id}"),
-                }
+        enum NextWork {
+            Leaf(Vec<(PageId, usize)>),
+            Internal(Vec<(Option<Vec<u8>>, Option<Vec<u8>>, PageId)>),
+        }
 
-                let hdr = leaf.header();
-                let count = hdr.slot_count as usize;
-                assert_eq!(
-                    hdr.free_start as usize,
-                    PAGE_HEADER_SIZE + count * SLOT_SIZE
-                );
-                assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
+        let work = {
+            match Page::open(pool.fetch_read(id)).unwrap() {
+                Page::Leaf(leaf) => {
+                    match *leaf_depth {
+                        None => *leaf_depth = Some(depth),
+                        Some(d) => assert_eq!(depth, d, "unbalanced B+Tree leaf depth at {id}"),
+                    }
 
-                if id != root_id {
-                    assert!(
-                        leaf.live_slot_count() >= 1,
-                        "empty non-root leaf leaked: {id}"
+                    let hdr = leaf.header();
+                    let count = hdr.slot_count as usize;
+                    assert_eq!(
+                        hdr.free_start as usize,
+                        PAGE_HEADER_SIZE + count * SLOT_SIZE
                     );
-                }
+                    assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
 
-                let mut tombstones = 0usize;
-                for i in 0..count {
-                    let slot = leaf.read_slot(i);
-                    let start = slot.offset as usize;
-                    let end = start + slot.key_len as usize + slot.val_len as usize;
-                    assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
-
-                    let k = leaf.key_at(i);
-                    if i > 0 {
+                    if id != root_id {
                         assert!(
-                            leaf.key_at(i - 1) < k,
-                            "unsorted/duplicate keys in leaf {id}"
+                            leaf.live_slot_count() >= 1,
+                            "empty non-root leaf leaked: {id}"
                         );
-                    }
-                    if let Some(lo) = min_bound {
-                        assert!(k >= lo, "leaf {id} key < min_bound");
-                    }
-                    if let Some(hi) = max_bound {
-                        assert!(k < hi, "leaf {id} key >= max_bound");
                     }
 
-                    if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
-                        tombstones += 1;
-                        assert_eq!(
-                            slot.flags & LeafSlot::FLAG_OVERFLOW,
-                            0,
-                            "tombstoned slot still owns overflow chain on leaf {id}"
-                        );
-                    } else if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
-                        let (mut ov_curr, total_len) = decode_overflow_stub(leaf.val_at(i));
-                        assert!(total_len > MAX_INLINE_VAL_SIZE);
-                        let mut seen_len = 0usize;
-                        while ov_curr != NULL_PAGE_ID {
+                    let mut tombstones = 0usize;
+                    let mut overflows = Vec::new();
+                    for i in 0..count {
+                        let slot = leaf.read_slot(i);
+                        let start = slot.offset as usize;
+                        let end = start + slot.key_len as usize + slot.val_len as usize;
+                        assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
+
+                        let k = leaf.key_at(i);
+                        if i > 0 {
                             assert!(
-                                visited.insert(ov_curr),
-                                "cycle/shared overflow page {ov_curr}"
+                                leaf.key_at(i - 1) < k,
+                                "unsorted/duplicate keys in leaf {id}"
                             );
-                            let ov_raw = arena.get(ov_curr);
-                            let ov_hdr = PageHeader::read(ov_raw).unwrap();
-                            assert_eq!(ov_hdr.page_type(), PageType::Overflow);
-                            seen_len += ov_hdr.slot_count as usize;
-                            ov_curr = ov_hdr.next_page;
                         }
-                        assert_eq!(seen_len, total_len, "overflow chain length mismatch");
-                    }
-                }
-                assert_eq!(tombstones, hdr.tombstone_count as usize);
-                dfs_leaves.push(id);
-            }
+                        if let Some(lo) = min_bound {
+                            assert!(k >= lo, "leaf {id} key < min_bound");
+                        }
+                        if let Some(hi) = max_bound {
+                            assert!(k < hi, "leaf {id} key >= max_bound");
+                        }
 
-            Page::Internal(internal) => {
-                let hdr = internal.header();
-                let count = hdr.slot_count as usize;
-                assert!(
-                    id != root_id || count >= 1,
-                    "root internal page {id} has a single child and must be collapsed"
-                );
-                assert_eq!(
-                    hdr.free_start as usize,
-                    PAGE_HEADER_SIZE + count * SLOT_SIZE
-                );
-                assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
-
-                for i in 0..count {
-                    let slot = internal.read_slot(i);
-                    let start = slot.offset as usize;
-                    let end = start + slot.key_len as usize;
-                    assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
-
-                    let k = internal.key_at(i);
-                    if i > 0 {
-                        assert!(internal.key_at(i - 1) < k, "unsorted keys in internal {id}");
+                        if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+                            tombstones += 1;
+                            assert_eq!(
+                                slot.flags & LeafSlot::FLAG_OVERFLOW,
+                                0,
+                                "tombstoned slot still owns overflow chain on leaf {id}"
+                            );
+                        } else if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
+                            let (head, total_len) = decode_overflow_stub(leaf.val_at(i));
+                            assert!(total_len > MAX_INLINE_VAL_SIZE);
+                            overflows.push((head, total_len));
+                        }
                     }
-                    if let Some(lo) = min_bound {
-                        assert!(k >= lo, "internal {id} key < min_bound");
-                    }
-                    if let Some(hi) = max_bound {
-                        assert!(k < hi, "internal {id} key >= max_bound");
-                    }
+                    assert_eq!(tombstones, hdr.tombstone_count as usize);
+                    dfs_leaves.push(id);
+                    NextWork::Leaf(overflows)
                 }
 
-                let leftmost_hi = if count > 0 {
-                    Some(internal.key_at(0))
-                } else {
-                    max_bound
-                };
-                Self::verify_node(
-                    arena,
-                    root_id,
-                    internal.leftmost_child(),
-                    depth + 1,
-                    min_bound,
-                    leftmost_hi,
-                    leaf_depth,
-                    dfs_leaves,
-                    visited,
-                );
+                Page::Internal(internal) => {
+                    let hdr = internal.header();
+                    let count = hdr.slot_count as usize;
+                    assert!(
+                        id != root_id || count >= 1,
+                        "root internal page {id} has a single child and must be collapsed"
+                    );
+                    assert_eq!(
+                        hdr.free_start as usize,
+                        PAGE_HEADER_SIZE + count * SLOT_SIZE
+                    );
+                    assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
 
-                for i in 0..count {
-                    let hi = if i + 1 < count {
-                        Some(internal.key_at(i + 1))
+                    for i in 0..count {
+                        let slot = internal.read_slot(i);
+                        let start = slot.offset as usize;
+                        let end = start + slot.key_len as usize;
+                        assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
+
+                        let k = internal.key_at(i);
+                        if i > 0 {
+                            assert!(internal.key_at(i - 1) < k, "unsorted keys in internal {id}");
+                        }
+                        if let Some(lo) = min_bound {
+                            assert!(k >= lo, "internal {id} key < min_bound");
+                        }
+                        if let Some(hi) = max_bound {
+                            assert!(k < hi, "internal {id} key >= max_bound");
+                        }
+                    }
+
+                    let mut children = Vec::with_capacity(count + 1);
+                    let leftmost_hi = if count > 0 {
+                        Some(internal.key_at(0).to_vec())
                     } else {
-                        max_bound
+                        max_bound.map(|b| b.to_vec())
                     };
+                    children.push((
+                        min_bound.map(|b| b.to_vec()),
+                        leftmost_hi,
+                        internal.leftmost_child(),
+                    ));
+
+                    for i in 0..count {
+                        let hi = if i + 1 < count {
+                            Some(internal.key_at(i + 1).to_vec())
+                        } else {
+                            max_bound.map(|b| b.to_vec())
+                        };
+                        children.push((
+                            Some(internal.key_at(i).to_vec()),
+                            hi,
+                            internal.child_at(i),
+                        ));
+                    }
+                    NextWork::Internal(children)
+                }
+            }
+        }; // guard ALWAYS drops here!
+
+        match work {
+            NextWork::Leaf(overflows) => {
+                for (mut ov_curr, total_len) in overflows {
+                    let mut seen_len = 0usize;
+                    while ov_curr != NULL_PAGE_ID {
+                        assert!(
+                            visited.insert(ov_curr),
+                            "cycle/shared overflow page {ov_curr}"
+                        );
+                        let (chunk_len, next_ov) = {
+                            let ov_raw = pool.fetch_read(ov_curr);
+                            let ov_hdr = PageHeader::read(&ov_raw).unwrap();
+                            assert_eq!(ov_hdr.page_type(), PageType::Overflow);
+                            (ov_hdr.slot_count as usize, ov_hdr.next_page)
+                        };
+                        seen_len += chunk_len;
+                        ov_curr = next_ov;
+                    }
+                    assert_eq!(seen_len, total_len, "overflow chain length mismatch");
+                }
+            }
+            NextWork::Internal(children) => {
+                for (lo, hi, child_id) in children {
                     Self::verify_node(
-                        arena,
+                        pool,
                         root_id,
-                        internal.child_at(i),
+                        child_id,
                         depth + 1,
-                        Some(internal.key_at(i)),
-                        hi,
+                        lo.as_deref(),
+                        hi.as_deref(),
                         leaf_depth,
                         dfs_leaves,
                         visited,
@@ -1886,7 +1956,7 @@ impl BTree {
 }
 
 struct BTreeScanIter<'a> {
-    arena: &'a PageArena,
+    pool: &'a BufferPool,
     front_page: PageId,
     front_idx: usize,
     back_page: PageId,
@@ -1895,47 +1965,61 @@ struct BTreeScanIter<'a> {
 }
 
 impl<'a> BTreeScanIter<'a> {
-    fn entry(&self, idx: usize, leaf: LeafPage<&'a RawPage>) -> Option<(&'a [u8], Cow<'a, [u8]>)> {
-        if leaf.read_slot(idx).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
-            return None;
-        }
-        let (k, v) = leaf.into_entry_ref(idx);
-        let val = match v {
-            LeafVal::Inline(slice) => Cow::Borrowed(slice),
-            LeafVal::Overflow { head, total_len } => {
-                Cow::Owned(self.arena.read_overflow_chain(head, total_len))
+    fn extract_entry(
+        pool: &'a BufferPool,
+        idx: usize,
+        guard: PageReadGuard<'a>,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let extracted = {
+            let leaf = LeafPage::open(&*guard).unwrap();
+            if leaf.read_slot(idx).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+                return None;
+            }
+            let (k, v) = leaf.entry_ref(idx);
+            match v {
+                LeafVal::Inline(slice) => return Some((k.to_vec(), slice.to_vec())),
+                LeafVal::Overflow { head, total_len } => (k.to_vec(), head, total_len),
             }
         };
-        Some((k, val))
+        drop(guard); // release leaf frame before walking overflow chain
+        Some((
+            extracted.0,
+            pool.read_overflow_chain(extracted.1, extracted.2),
+        ))
     }
 }
 
 impl<'a> Iterator for BTreeScanIter<'a> {
-    type Item = (&'a [u8], Cow<'a, [u8]>);
+    type Item = (Vec<u8>, Vec<u8>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let arena = self.arena;
+        let pool = self.pool;
         while !self.done {
             if self.front_page == self.back_page && self.front_idx >= self.back_idx {
                 self.done = true;
                 break;
             }
 
-            let leaf = LeafPage::open(arena.get(self.front_page)).unwrap();
-            if self.front_idx >= leaf.slot_count() {
-                let next = leaf.header().next_page;
-                if next == NULL_PAGE_ID {
+            let guard = pool.fetch_read(self.front_page);
+            let (slot_count, next_page) = {
+                let leaf = LeafPage::open(&*guard).unwrap();
+                (leaf.slot_count(), leaf.header().next_page)
+            };
+
+            if self.front_idx >= slot_count {
+                drop(guard);
+                if next_page == NULL_PAGE_ID {
                     self.done = true;
                     break;
                 }
-                self.front_page = next;
+                self.front_page = next_page;
                 self.front_idx = 0;
                 continue;
             }
 
             let idx = self.front_idx;
             self.front_idx += 1;
-            if let Some(item) = self.entry(idx, leaf) {
+            if let Some(item) = Self::extract_entry(pool, idx, guard) {
                 return Some(item);
             }
         }
@@ -1945,29 +2029,33 @@ impl<'a> Iterator for BTreeScanIter<'a> {
 
 impl<'a> DoubleEndedIterator for BTreeScanIter<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let arena = self.arena;
+        let pool = self.pool;
         while !self.done {
             if self.front_page == self.back_page && self.front_idx >= self.back_idx {
                 self.done = true;
                 break;
             }
 
-            let leaf = LeafPage::open(arena.get(self.back_page)).unwrap();
+            let guard = pool.fetch_read(self.back_page);
+            let prev_page = LeafPage::open(&*guard).unwrap().header().previous_page;
+
             if self.back_idx == 0 {
-                let prev = leaf.header().previous_page;
-                if prev == NULL_PAGE_ID {
+                drop(guard);
+                if prev_page == NULL_PAGE_ID {
                     self.done = true;
                     break;
                 }
-                let prev_leaf = LeafPage::open(arena.get(prev)).unwrap();
-                self.back_page = prev;
-                self.back_idx = prev_leaf.slot_count();
+                let prev_count = LeafPage::open(pool.fetch_read(prev_page))
+                    .unwrap()
+                    .slot_count();
+                self.back_page = prev_page;
+                self.back_idx = prev_count;
                 continue;
             }
 
             self.back_idx -= 1;
             let idx = self.back_idx;
-            if let Some(item) = self.entry(idx, leaf) {
+            if let Some(item) = Self::extract_entry(pool, idx, guard) {
                 return Some(item);
             }
         }
@@ -1981,8 +2069,58 @@ impl<'a> std::iter::FusedIterator for BTreeScanIter<'a> {}
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::ops::{Deref, DerefMut};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     type Oracle = BTreeMap<Vec<u8>, Vec<u8>>;
+    type Entry = (Vec<u8>, Vec<u8>);
+
+    static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTree {
+        tree: Option<BTree>,
+        path: PathBuf,
+    }
+
+    impl TestTree {
+        fn open_with_pool(pool_size: usize) -> Self {
+            let id = NEXT_DB_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("btdb_test_{}_{id}.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let tree = BTree::open(&path, pool_size).unwrap();
+            Self {
+                tree: Some(tree),
+                path,
+            }
+        }
+
+        fn reopen(&mut self, pool_size: usize) {
+            drop(self.tree.take()); // flushes all dirty frames + MetaPage and closes file
+            self.tree = Some(BTree::open(&self.path, pool_size).unwrap());
+        }
+    }
+
+    impl Deref for TestTree {
+        type Target = BTree;
+        fn deref(&self) -> &BTree {
+            self.tree.as_ref().unwrap()
+        }
+    }
+
+    impl DerefMut for TestTree {
+        fn deref_mut(&mut self) -> &mut BTree {
+            self.tree.as_mut().unwrap()
+        }
+    }
+
+    impl Drop for TestTree {
+        fn drop(&mut self) {
+            drop(self.tree.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 
     struct XorShift(u64);
 
@@ -1998,20 +2136,16 @@ mod tests {
         }
     }
 
-    fn new_pair() -> (BTree, Oracle) {
-        (BTree::new(), BTreeMap::new())
+    fn new_pair() -> (TestTree, Oracle) {
+        // Small 16-frame pool forces constant Clock eviction in every test
+        (TestTree::open_with_pool(16), BTreeMap::new())
     }
 
     fn assert_matches_oracle(tree: &BTree, btmap: &BTreeMap<Vec<u8>, Vec<u8>>) {
         let mut actual_count = 0usize;
         for ((ak, av), (ek, ev)) in tree.scan::<[u8], _>(..).zip(btmap.iter()) {
-            assert_eq!(ak, ek.as_slice(), "scan key mismatch");
-            assert_eq!(
-                av.as_ref(),
-                ev.as_slice(),
-                "scan val mismatch for key {:?}",
-                ek
-            );
+            assert_eq!(&ak, ek, "scan key mismatch");
+            assert_eq!(&av, ev, "scan val mismatch for key {:?}", ek);
             actual_count += 1;
         }
         assert_eq!(actual_count, btmap.len(), "scan length mismatch");
@@ -2085,9 +2219,9 @@ mod tests {
             &v_inline_mid,
             &v_inline_max,
             &v_overflow_min,
-            &v_tiny, // overflow -> <= 8B inline
+            &v_tiny,
             &v_overflow_big,
-            &v_inline_mid, // overflow -> > 8B inline
+            &v_inline_mid,
         ] {
             tree.insert(&max_k, val);
             oracle.insert(max_k.clone(), val.clone());
@@ -2127,10 +2261,7 @@ mod tests {
         populate_sequential(&mut tree, &mut oracle);
 
         let end = 233usize.to_be_bytes();
-        let got: Vec<_> = tree
-            .scan(..end)
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
+        let got: Vec<_> = tree.scan(..end).collect();
         let expected: Vec<_> = oracle
             .range(..end.to_vec())
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -2145,10 +2276,7 @@ mod tests {
 
         let r1 = 100usize.to_be_bytes();
         let r2 = 250usize.to_be_bytes();
-        let got: Vec<_> = tree
-            .scan(r1..=r2)
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
+        let got: Vec<_> = tree.scan(r1..=r2).collect();
         let expected: Vec<_> = oracle
             .range(r1.to_vec()..=r2.to_vec())
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -2161,18 +2289,12 @@ mod tests {
         let (mut tree, mut oracle) = new_pair();
         populate_sequential(&mut tree, &mut oracle);
 
-        let got_full: Vec<_> = tree
-            .scan::<[u8], _>(..)
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
+        let got_full: Vec<_> = tree.scan::<[u8], _>(..).collect();
         let expected_full: Vec<_> = oracle.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         assert_eq!(got_full, expected_full);
 
         let start = 4_900usize.to_be_bytes();
-        let got_from: Vec<_> = tree
-            .scan(start..)
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
+        let got_from: Vec<_> = tree.scan(start..).collect();
         let expected_from: Vec<_> = oracle
             .range(start.to_vec()..)
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -2256,10 +2378,7 @@ mod tests {
             let b = (rng.next_u64() as u32 % 3_200).to_be_bytes().to_vec();
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
 
-            let got: Vec<_> = tree
-                .scan(a.clone()..b.clone())
-                .map(|(k, v)| (k.to_vec(), v.into_owned()))
-                .collect();
+            let got: Vec<_> = tree.scan(a.clone()..b.clone()).collect();
             let expected: Vec<_> = oracle
                 .range(a.clone()..b.clone())
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -2268,17 +2387,13 @@ mod tests {
 
             let mut expected_rev = expected;
             expected_rev.reverse();
-            let got_rev: Vec<_> = tree
-                .scan(a..b)
-                .rev()
-                .map(|(k, v)| (k.to_vec(), v.into_owned()))
-                .collect();
+            let got_rev: Vec<_> = tree.scan(a..b).rev().collect();
             assert_eq!(got_rev, expected_rev);
         }
         tree.verify_invariants();
     }
 
-    fn delete_everything_in_random_order() -> (BTree, Oracle, XorShift) {
+    fn delete_everything_in_random_order() -> (TestTree, Oracle, XorShift) {
         let (mut tree, mut oracle) = new_pair();
         populate_sequential(&mut tree, &mut oracle);
         let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
@@ -2303,7 +2418,7 @@ mod tests {
         assert!(oracle.is_empty());
         assert_eq!(tree.scan::<[u8], _>(..).count(), 0);
         assert_eq!(
-            tree.arena.live_pages(),
+            tree.pool.live_pages(),
             1,
             "leaked pages after deleting everything!"
         );
@@ -2328,7 +2443,39 @@ mod tests {
         assert_matches_oracle(&tree, &oracle);
     }
 
-    type Entry = (Vec<u8>, Vec<u8>);
+    #[test]
+    fn persistence_drop_and_reopen_with_4_frame_eviction() {
+        let mut tree = TestTree::open_with_pool(4);
+        let mut oracle = Oracle::new();
+        let mut rng = XorShift::new(0xCAFE_BABE_1234_5678);
+
+        // Phase 1: Populate + mixed chaos under 4-frame eviction
+        populate_sequential(&mut tree, &mut oracle);
+        run_recurring_chaos(&mut tree, &mut oracle, &mut rng, 10_000);
+        tree.verify_invariants();
+
+        // Phase 2: Flush, drop, reopen from disk with 4 frames
+        tree.reopen(4);
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+
+        // Phase 3: Mutate reopened DB further, then drop & reopen again
+        run_recurring_chaos(&mut tree, &mut oracle, &mut rng, 10_000);
+        tree.reopen(4);
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+
+        // Phase 4: Delete everything, reopen, confirm 1 live leaf + zero leaks
+        let keys: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+        for k in &keys {
+            assert!(tree.delete(k));
+            oracle.remove(k);
+        }
+        tree.reopen(4);
+        assert_eq!(tree.scan::<[u8], _>(..).count(), 0);
+        assert_eq!(tree.pool.live_pages(), 1);
+        tree.verify_invariants();
+    }
 
     fn is_empty_range(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
         use Bound::*;
@@ -2342,16 +2489,11 @@ mod tests {
     }
 
     fn tree_fwd(tree: &BTree, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
-        tree.scan((lo.clone(), hi.clone()))
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect()
+        tree.scan((lo.clone(), hi.clone())).collect()
     }
 
     fn tree_rev(tree: &BTree, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
-        tree.scan((lo.clone(), hi.clone()))
-            .rev()
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect()
+        tree.scan((lo.clone(), hi.clone())).rev().collect()
     }
 
     fn oracle_range(oracle: &Oracle, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
@@ -2426,15 +2568,8 @@ mod tests {
         let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
         run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
 
-        let mut fwd: Vec<Entry> = tree
-            .scan::<[u8], _>(..)
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
-        let rev: Vec<Entry> = tree
-            .scan::<[u8], _>(..)
-            .rev()
-            .map(|(k, v)| (k.to_vec(), v.into_owned()))
-            .collect();
+        let mut fwd: Vec<Entry> = tree.scan::<[u8], _>(..).collect();
+        let rev: Vec<Entry> = tree.scan::<[u8], _>(..).rev().collect();
 
         assert_eq!(fwd.len(), oracle.len());
         fwd.reverse();
@@ -2489,7 +2624,6 @@ mod tests {
                 } else {
                     (t.next(), o.next())
                 };
-                let got = got.map(|(k, v)| (k.to_vec(), v.into_owned()));
                 let want = want.map(|(k, v)| (k.clone(), v.clone()));
                 assert_eq!(got, want, "interleaved mismatch for ({lo:?}, {hi:?})");
                 if want.is_none() {
@@ -2510,11 +2644,7 @@ mod tests {
         for k in [b"a", b"b", b"c"] {
             tree.insert(k, k);
         }
-        let keys: Vec<Vec<u8>> = tree
-            .scan::<[u8], _>(..)
-            .rev()
-            .map(|(k, _)| k.to_vec())
-            .collect();
+        let keys: Vec<Vec<u8>> = tree.scan::<[u8], _>(..).rev().map(|(k, _)| k).collect();
         assert_eq!(keys, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
 
         let (mut tree, mut oracle) = new_pair();
@@ -2537,8 +2667,8 @@ mod tests {
         page.insert(&[1u8; 20], 1).unwrap();
         page.insert(&[2u8; 20], 2).unwrap();
         page.insert(&[3u8; 20], 3).unwrap();
-        page.delete_slot(1); // 20 bytes of unreclaimed garbage
-        page.insert(&[4u8; 25], 4).unwrap(); // needs 33 > 28 -> must compact first
+        page.delete_slot(1);
+        page.insert(&[4u8; 25], 4).unwrap();
 
         let hdr = page.header();
         assert!(
@@ -2554,14 +2684,6 @@ mod tests {
         assert_eq!(page.child_at(2), 4);
     }
 
-    // ---------------------------------------------------------------------
-    // 2. BTree::delete collapses a parent that is left with one child by
-    //    splicing that child into the grandparent. That moves a whole subtree
-    //    up one level, so leaves end up at different depths (which
-    //    verify_invariants asserts against). Checking after EVERY delete
-    //    catches it; your delete-everything stage only verified at the end,
-    //    when the tree was already empty.
-    // ---------------------------------------------------------------------
     #[test]
     fn tree_stays_balanced_while_deleting_in_random_order() {
         let (mut tree, mut oracle) = new_pair();
@@ -2582,23 +2704,14 @@ mod tests {
         for (n, k) in keys.iter().enumerate() {
             assert!(tree.delete(k));
             oracle.remove(k);
-            tree.verify_invariants(); // expect "unbalanced B+Tree leaf depth" today
+            tree.verify_invariants();
             if n % 50 == 0 {
                 assert_matches_oracle(&tree, &oracle);
             }
         }
-        assert_eq!(tree.arena.live_pages(), 1);
+        assert_eq!(tree.pool.live_pages(), 1);
     }
 
-    // ---------------------------------------------------------------------
-    // 3. Chaos test whose keys RECUR.
-    //
-    //    In the original chaos loop every key gets fresh random tail bytes, so
-    //    a delete or an overwrite practically never hits an existing key
-    //    (get/delete are almost always miss == miss). Here the tail is a pure
-    //    function of key_num, so ~9,000 distinct keys are hit over and over.
-    //    Different `variant`s give keys that are prefixes of each other.
-    // ---------------------------------------------------------------------
     fn recurring_key(rng: &mut XorShift) -> Vec<u8> {
         let key_num = (rng.next_u64() % 3_000) as u32;
         let variant = rng.next_u64() % 3;
@@ -2655,18 +2768,18 @@ mod tests {
     #[test]
     fn recurring_key_chaos_across_many_seeds() {
         for seed in 1u64..=16 {
-            let (mut tree, mut oracle) = new_pair();
+            let mut tree = TestTree::open_with_pool(32);
+            let mut oracle = Oracle::new();
             let mut rng = XorShift::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             run_recurring_chaos(&mut tree, &mut oracle, &mut rng, 20_000);
 
-            // Then drain everything and make sure nothing leaks.
             let keys: Vec<Vec<u8>> = oracle.keys().cloned().collect();
             for k in &keys {
                 assert!(tree.delete(k), "seed {seed}");
                 oracle.remove(k);
             }
             tree.verify_invariants();
-            assert_eq!(tree.arena.live_pages(), 1, "leak with seed {seed}");
+            assert_eq!(tree.pool.live_pages(), 1, "leak with seed {seed}");
         }
     }
 
@@ -2679,7 +2792,7 @@ mod tests {
         const N: usize = 100_000;
         const LOOKUPS: usize = 2_000_000;
 
-        let mut tree = BTree::new();
+        let mut tree = TestTree::open_with_pool(2048);
         let mut keys: Vec<[u8; 8]> = Vec::with_capacity(N);
         for i in 0..N {
             let k = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
@@ -2690,7 +2803,6 @@ mod tests {
         let mut rng = XorShift::new(0x1234_5678_9ABC_DEF1);
         let order: Vec<usize> = (0..LOOKUPS).map(|_| rng.next_u64() as usize % N).collect();
 
-        // warm-up
         for &i in order.iter().take(100_000) {
             black_box(tree.get(black_box(&keys[i])));
         }
@@ -2704,7 +2816,7 @@ mod tests {
             "point lookups: {:.1} ns/lookup ({} keys, {} pages)",
             elapsed.as_nanos() as f64 / LOOKUPS as f64,
             N,
-            tree.arena.live_pages()
+            tree.pool.live_pages()
         );
     }
 
@@ -2715,7 +2827,7 @@ mod tests {
         use std::time::Instant;
 
         const N: usize = 100_000;
-        let mut tree = BTree::new();
+        let mut tree = TestTree::open_with_pool(2048);
         for i in 0..N {
             let k = (i as u64).to_be_bytes();
             tree.insert(&k, &k);

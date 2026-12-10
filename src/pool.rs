@@ -1,8 +1,6 @@
 use crate::disk::DiskManager;
 use crate::pod::{pod_from_bytes, pod_from_bytes_mut};
-use crate::{
-    META_PAGE_ID, MetaPage, NULL_PAGE_ID, PAGE_SIZE, PageHeader, PageId, PageType, RawPage,
-};
+use crate::{MetaPage, PageHeader, PageId, PageType, RawPage, META_PAGE_ID, NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, OVERFLOW_CHUNK_SIZE};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -15,8 +13,8 @@ struct FrameMeta {
     ref_bit: bool,
 }
 
-struct PoolState {
-    meta: MetaPage,
+pub struct PoolState {
+    pub(crate) meta: MetaPage,
     meta_dirty: bool,
     page_table: HashMap<PageId, usize>,
     frames_meta: Vec<FrameMeta>,
@@ -24,13 +22,13 @@ struct PoolState {
     clock_hand: usize,
 }
 
-struct BufferPool {
+pub struct BufferPool {
     disk: DiskManager,
     frames: Vec<RefCell<RawPage>>,
-    state: RefCell<PoolState>,
+    pub state: RefCell<PoolState>,
 }
 
-struct PageReadGuard<'a> {
+pub struct PageReadGuard<'a> {
     pool: &'a BufferPool,
     frame_idx: usize,
     page_id: PageId,
@@ -51,7 +49,7 @@ impl Drop for PageReadGuard<'_> {
     }
 }
 
-struct PageWriteGuard<'a> {
+pub struct PageWriteGuard<'a> {
     pool: &'a BufferPool,
     frame_idx: usize,
     page_id: PageId,
@@ -60,7 +58,7 @@ struct PageWriteGuard<'a> {
 
 impl PageWriteGuard<'_> {
     #[inline(always)]
-    fn page_id(&self) -> PageId {
+    pub(crate) fn page_id(&self) -> PageId {
         self.page_id
     }
 }
@@ -87,7 +85,7 @@ impl Drop for PageWriteGuard<'_> {
 }
 
 impl BufferPool {
-    fn open(path: impl AsRef<Path>, pool_size: usize) -> std::io::Result<Self> {
+    pub(crate) fn open(path: impl AsRef<Path>, pool_size: usize) -> std::io::Result<Self> {
         assert!(pool_size >= 4, "pool_size must be at least 4 frames");
         let disk = DiskManager::open(path)?;
         let file_len = disk.file_len()?;
@@ -157,11 +155,11 @@ impl BufferPool {
         })
     }
 
-    fn root_page(&self) -> PageId {
+    pub(crate) fn root_page(&self) -> PageId {
         self.state.borrow().meta.root_page
     }
 
-    fn set_root_page(&self, root: PageId) {
+    pub(crate) fn set_root_page(&self, root: PageId) {
         let mut st = self.state.borrow_mut();
         st.meta.root_page = root;
         st.meta_dirty = true;
@@ -248,7 +246,7 @@ impl BufferPool {
         }
     }
 
-    fn fetch_read(&self, page_id: PageId) -> PageReadGuard<'_> {
+    pub(crate) fn fetch_read(&self, page_id: PageId) -> PageReadGuard<'_> {
         let frame_idx = self.pin_page(page_id);
         PageReadGuard {
             pool: self,
@@ -258,7 +256,7 @@ impl BufferPool {
         }
     }
 
-    fn fetch_write(&self, page_id: PageId) -> PageWriteGuard<'_> {
+    pub(crate) fn fetch_write(&self, page_id: PageId) -> PageWriteGuard<'_> {
         let frame_idx = self.pin_page(page_id);
         PageWriteGuard {
             pool: self,
@@ -268,7 +266,7 @@ impl BufferPool {
         }
     }
 
-    fn new_page(&self, page_type: PageType) -> PageWriteGuard<'_> {
+    pub(crate) fn new_page(&self, page_type: PageType) -> PageWriteGuard<'_> {
         assert!(
             page_type == PageType::Leaf
                 || page_type == PageType::Internal
@@ -344,7 +342,7 @@ impl BufferPool {
         }
     }
 
-    fn free_page(&self, page_id: PageId) {
+    pub(crate) fn free_page(&self, page_id: PageId) {
         assert_ne!(page_id, NULL_PAGE_ID);
         assert_ne!(page_id, META_PAGE_ID);
 
@@ -382,7 +380,7 @@ impl BufferPool {
         };
     }
 
-    fn flush_all(&self) -> std::io::Result<()> {
+    pub fn flush_all(&self) -> std::io::Result<()> {
         let mut st = self.state.borrow_mut();
         for (idx, fm) in st.frames_meta.iter_mut().enumerate() {
             if fm.page_id != NULL_PAGE_ID && fm.is_dirty {
@@ -403,6 +401,67 @@ impl BufferPool {
             st.meta_dirty = false;
         }
         self.disk.sync()
+    }
+}
+
+impl BufferPool {
+    pub(crate) fn alloc_overflow_chain(&self, val: &[u8]) -> PageId {
+        let mut next_id = NULL_PAGE_ID;
+        for chunk in val.chunks(OVERFLOW_CHUNK_SIZE).rev() {
+            let mut guard = self.new_page(PageType::Overflow);
+            let id = guard.page_id();
+            guard.0[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+            let hdr = PageHeader::read_mut(&mut guard).unwrap();
+            hdr.slot_count = chunk.len() as u16;
+            hdr.next_page = next_id;
+            next_id = id;
+        }
+        next_id
+    }
+
+    pub(crate) fn read_overflow_chain(&self, mut curr: PageId, total_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(total_len);
+        while curr != NULL_PAGE_ID {
+            let guard = self.fetch_read(curr);
+            let hdr = PageHeader::read(&guard).unwrap();
+            debug_assert_eq!(hdr.page_type(), PageType::Overflow);
+            let len = hdr.slot_count as usize;
+            out.extend_from_slice(&guard.0[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + len]);
+            curr = hdr.next_page;
+        }
+        debug_assert_eq!(out.len(), total_len);
+        out
+    }
+
+    pub fn free_overflow_chain(&self, mut curr: PageId) {
+        while curr != NULL_PAGE_ID {
+            let next = {
+                let guard = self.fetch_read(curr);
+                let hdr = PageHeader::read(&guard).unwrap();
+                debug_assert_eq!(hdr.page_type(), PageType::Overflow);
+                hdr.next_page
+            }; // guard drops here -> pin_count == 0!
+            self.free_page(curr);
+            curr = next;
+        }
+    }
+}
+
+impl BufferPool {
+    fn freelist_len(&self) -> usize {
+        let mut count = 0usize;
+        let mut curr = self.state.borrow().meta.free_head;
+        while curr != NULL_PAGE_ID {
+            let guard = self.fetch_read(curr);
+            curr = PageHeader::read(&guard).unwrap().next_page;
+            count += 1;
+        }
+        count
+    }
+
+    /// Live tree + overflow pages (excludes MetaPage 0 and freed pages).
+    pub(crate) fn live_pages(&self) -> usize {
+        self.page_count() as usize - 1 - self.freelist_len()
     }
 }
 
