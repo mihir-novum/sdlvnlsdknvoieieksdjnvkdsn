@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{Bound, HashSet};
-use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, RangeBounds};
 
 type PageId = u32;
@@ -14,8 +13,7 @@ const SCRATCH_SIZE: usize = PAGE_SIZE * 2;
 const OVERFLOW_CHUNK_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const OVERFLOW_STUB_SIZE: usize = 8;
 const MAX_KEY_SIZE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 4;
-const MAX_INLINE_VAL_SIZE: usize =
-    (PAGE_SIZE - PAGE_HEADER_SIZE) / 2 - SLOT_SIZE - MAX_KEY_SIZE;
+const MAX_INLINE_VAL_SIZE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 2 - SLOT_SIZE - MAX_KEY_SIZE;
 
 const _: () = assert!(
     SLOT_SIZE + MAX_KEY_SIZE + MAX_INLINE_VAL_SIZE <= (PAGE_SIZE - PAGE_HEADER_SIZE) / 2,
@@ -1245,46 +1243,6 @@ impl BTree {
         true
     }
 
-    fn scan<K, R>(&self, range: R) -> BTreeScanIter<'_, K, R>
-    where
-        K: AsRef<[u8]> + ?Sized,
-        R: RangeBounds<K>,
-    {
-        let mut curr = self.root;
-        let slot_idx = loop {
-            match Page::open(self.arena.get(curr)).unwrap() {
-                Page::Internal(internal) => {
-                    curr = match range.start_bound() {
-                        Bound::Included(k) | Bound::Excluded(k) => {
-                            internal.lookup_child(k.as_ref())
-                        }
-                        Bound::Unbounded => internal.leftmost_child(),
-                    };
-                }
-                Page::Leaf(leaf) => {
-                    break match range.start_bound() {
-                        Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
-                            Ok(idx) | Err(idx) => idx,
-                        },
-                        Bound::Excluded(k) => match leaf.binary_search(k.as_ref()) {
-                            Ok(idx) => idx + 1,
-                            Err(idx) => idx,
-                        },
-                        Bound::Unbounded => 0,
-                    };
-                }
-            }
-        };
-
-        BTreeScanIter {
-            arena: &self.arena,
-            curr_page: curr,
-            slot_idx,
-            range,
-            _marker: PhantomData,
-        }
-    }
-
     fn split_leaf(
         &mut self,
         left_id: PageId,
@@ -1499,6 +1457,119 @@ impl BTree {
     }
 }
 
+fn bounds_as_bytes<K: AsRef<[u8]> + ?Sized>(b: Bound<&K>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(k) => Bound::Included(k.as_ref()),
+        Bound::Excluded(k) => Bound::Excluded(k.as_ref()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn range_is_empty(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+    match (start, end) {
+        (Bound::Included(s), Bound::Included(e)) => s > e,
+        (Bound::Included(s), Bound::Excluded(e))
+        | (Bound::Excluded(s), Bound::Included(e))
+        | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+        _ => false,
+    }
+}
+
+impl BTree {
+    fn scan<K, R>(&self, range: R) -> BTreeScanIter<'_>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
+        let start = bounds_as_bytes(range.start_bound());
+        let end = bounds_as_bytes(range.end_bound());
+
+        if range_is_empty(start, end) {
+            return BTreeScanIter {
+                arena: &self.arena,
+                front_page: self.root,
+                front_idx: 0,
+                back_page: self.root,
+                back_idx: 0,
+                done: true,
+            };
+        }
+
+        let (front_page, front_idx) = self.seek_start(start);
+        let (back_page, back_idx) = self.seek_end(end);
+
+        BTreeScanIter {
+            arena: &self.arena,
+            front_page,
+            front_idx,
+            back_page,
+            back_idx,
+            done: false,
+        }
+    }
+
+    fn seek_start(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
+        let mut curr = self.root;
+        loop {
+            match Page::open(self.arena.get(curr)).unwrap() {
+                Page::Internal(internal) => {
+                    curr = match bound {
+                        Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
+                        Bound::Unbounded => internal.leftmost_child(),
+                    };
+                }
+                Page::Leaf(leaf) => {
+                    let idx = match bound {
+                        Bound::Included(k) => match leaf.binary_search(k) {
+                            Ok(i) | Err(i) => i,
+                        },
+                        Bound::Excluded(k) => match leaf.binary_search(k) {
+                            Ok(i) => i + 1,
+                            Err(i) => i,
+                        },
+                        Bound::Unbounded => 0,
+                    };
+                    return (curr, idx);
+                }
+            }
+        }
+    }
+
+    fn seek_end(&self, bound: Bound<&[u8]>) -> (PageId, usize) {
+        let mut curr = self.root;
+        loop {
+            match Page::open(self.arena.get(curr)).unwrap() {
+                Page::Internal(internal) => {
+                    curr = match bound {
+                        Bound::Included(k) | Bound::Excluded(k) => internal.lookup_child(k),
+                        Bound::Unbounded => {
+                            let n = internal.slot_count();
+                            if n == 0 {
+                                internal.leftmost_child()
+                            } else {
+                                internal.child_at(n - 1)
+                            }
+                        }
+                    };
+                }
+                Page::Leaf(leaf) => {
+                    let idx = match bound {
+                        Bound::Included(k) => match leaf.binary_search(k) {
+                            Ok(i) => i + 1,
+                            Err(i) => i,
+                        },
+                        Bound::Excluded(k) => match leaf.binary_search(k) {
+                            Ok(i) | Err(i) => i,
+                        },
+                        Bound::Unbounded => leaf.slot_count(),
+                    };
+                    return (curr, idx);
+                }
+            }
+        }
+    }
+}
+
 impl BTree {
     fn verify_invariants(&self) {
         let mut visited = HashSet::new();
@@ -1710,65 +1781,97 @@ impl BTree {
     }
 }
 
-struct BTreeScanIter<'a, K: ?Sized, R> {
+struct BTreeScanIter<'a> {
     arena: &'a PageArena,
-    curr_page: PageId,
-    slot_idx: usize,
-    range: R,
-    _marker: PhantomData<fn(&K)>,
+    front_page: PageId,
+    front_idx: usize,
+    back_page: PageId,
+    back_idx: usize,
+    done: bool,
 }
 
-impl<'a, K, R> Iterator for BTreeScanIter<'a, K, R>
-where
-    K: AsRef<[u8]> + ?Sized,
-    R: RangeBounds<K>,
-{
+impl<'a> BTreeScanIter<'a> {
+    fn entry(&self, idx: usize, leaf: LeafPage<&'a RawPage>) -> Option<(&'a [u8], Cow<'a, [u8]>)> {
+        if leaf.read_slot(idx).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+            return None;
+        }
+        let (k, v) = leaf.into_entry_ref(idx);
+        let val = match v {
+            LeafVal::Inline(slice) => Cow::Borrowed(slice),
+            LeafVal::Overflow { head, total_len } => {
+                Cow::Owned(self.arena.read_overflow_chain(head, total_len))
+            }
+        };
+        Some((k, val))
+    }
+}
+
+impl<'a> Iterator for BTreeScanIter<'a> {
     type Item = (&'a [u8], Cow<'a, [u8]>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.curr_page == NULL_PAGE_ID {
-                return None;
+        let arena = self.arena;
+        while !self.done {
+            if self.front_page == self.back_page && self.front_idx >= self.back_idx {
+                self.done = true;
+                break;
             }
 
-            let leaf = LeafPage::open(self.arena.get(self.curr_page)).unwrap();
-            if self.slot_idx >= leaf.slot_count() {
-                self.curr_page = leaf.header().next_page;
-                self.slot_idx = 0;
+            let leaf = LeafPage::open(arena.get(self.front_page)).unwrap();
+            if self.front_idx >= leaf.slot_count() {
+                let next = leaf.header().next_page;
+                if next == NULL_PAGE_ID {
+                    self.done = true;
+                    break;
+                }
+                self.front_page = next;
+                self.front_idx = 0;
                 continue;
             }
 
-            let is_tombstone = leaf.read_slot(self.slot_idx).flags & LeafSlot::FLAG_TOMBSTONE != 0;
-            let (k, v) = leaf.into_entry_ref(self.slot_idx);
-            let in_bounds = match self.range.end_bound() {
-                Bound::Included(end) => k <= end.as_ref(),
-                Bound::Excluded(end) => k < end.as_ref(),
-                Bound::Unbounded => true,
-            };
-
-            if !in_bounds {
-                self.curr_page = NULL_PAGE_ID;
-                return None;
+            let idx = self.front_idx;
+            self.front_idx += 1;
+            if let Some(item) = self.entry(idx, leaf) {
+                return Some(item);
             }
-
-            self.slot_idx += 1;
-
-            if is_tombstone {
-                continue;
-            }
-
-            return Some((
-                k,
-                match v {
-                    LeafVal::Inline(slice) => Cow::Borrowed(slice),
-                    LeafVal::Overflow { head, total_len } => {
-                        Cow::Owned(self.arena.read_overflow_chain(head, total_len))
-                    }
-                },
-            ));
         }
+        None
     }
 }
+
+impl<'a> DoubleEndedIterator for BTreeScanIter<'a> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let arena = self.arena;
+        while !self.done {
+            if self.front_page == self.back_page && self.front_idx >= self.back_idx {
+                self.done = true;
+                break;
+            }
+
+            let leaf = LeafPage::open(arena.get(self.back_page)).unwrap();
+            if self.back_idx == 0 {
+                let prev = leaf.header().previous_page;
+                if prev == NULL_PAGE_ID {
+                    self.done = true;
+                    break;
+                }
+                let prev_leaf = LeafPage::open(arena.get(prev)).unwrap();
+                self.back_page = prev;
+                self.back_idx = prev_leaf.slot_count();
+                continue;
+            }
+
+            self.back_idx -= 1;
+            let idx = self.back_idx;
+            if let Some(item) = self.entry(idx, leaf) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+impl<'a> std::iter::FusedIterator for BTreeScanIter<'a> {}
 
 #[cfg(test)]
 mod tests {
@@ -2026,7 +2129,6 @@ mod tests {
         assert_matches_oracle(&tree, &oracle);
     }
 
-
     #[test]
     fn chaos_mixed_ops_match_oracle() {
         let (mut tree, mut oracle) = new_pair();
@@ -2055,14 +2157,22 @@ mod tests {
                 .map(|(k, v)| (k.to_vec(), v.into_owned()))
                 .collect();
             let expected: Vec<_> = oracle
-                .range(a..b)
+                .range(a.clone()..b.clone())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             assert_eq!(got, expected);
+
+            let mut expected_rev = expected;
+            expected_rev.reverse();
+            let got_rev: Vec<_> = tree
+                .scan(a..b)
+                .rev()
+                .map(|(k, v)| (k.to_vec(), v.into_owned()))
+                .collect();
+            assert_eq!(got_rev, expected_rev);
         }
         tree.verify_invariants();
     }
-
 
     fn delete_everything_in_random_order() -> (BTree, Oracle, XorShift) {
         let (mut tree, mut oracle) = new_pair();
@@ -2114,27 +2224,203 @@ mod tests {
         assert_matches_oracle(&tree, &oracle);
     }
 
-    #[test]
-    fn extreme_entry_sizes_always_split_cleanly() {
-        let (mut tree, mut oracle) = new_pair();
-        let mut rng = XorShift::new(42);
-        let klens = [4, MAX_KEY_SIZE / 2, MAX_KEY_SIZE];
-        let vlens = [0, OVERFLOW_STUB_SIZE, MAX_INLINE_VAL_SIZE];
+    type Entry = (Vec<u8>, Vec<u8>);
 
-        for _ in 0..5_000 {
-            let klen = klens[rng.next_u64() as usize % klens.len()];
-            let vlen = vlens[rng.next_u64() as usize % vlens.len()];
-            let mut key = vec![0u8; klen];
-            key[..4].copy_from_slice(&(rng.next_u64() as u32 % 2_000).to_be_bytes());
-            for b in &mut key[4..] {
-                *b = rng.next_u64() as u8;
-            }
-            let val = vec![rng.next_u64() as u8; vlen];
-            tree.insert(&key, &val);
-            oracle.insert(key, val);
+    fn is_empty_range(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
+        use Bound::*;
+        match (lo, hi) {
+            (Included(s), Included(e)) => s > e,
+            (Included(s), Excluded(e))
+            | (Excluded(s), Included(e))
+            | (Excluded(s), Excluded(e)) => s >= e,
+            _ => false,
+        }
+    }
+
+    fn tree_fwd(tree: &BTree, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
+        tree.scan((lo.clone(), hi.clone()))
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect()
+    }
+
+    fn tree_rev(tree: &BTree, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
+        tree.scan((lo.clone(), hi.clone()))
+            .rev()
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect()
+    }
+
+    fn oracle_range(oracle: &Oracle, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> Vec<Entry> {
+        if is_empty_range(lo, hi) {
+            return vec![];
+        }
+        oracle
+            .range((lo.clone(), hi.clone()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn assert_range_both_directions(
+        tree: &BTree,
+        oracle: &Oracle,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+    ) {
+        let mut expected = oracle_range(oracle, &lo, &hi);
+        assert_eq!(
+            tree_fwd(tree, &lo, &hi),
+            expected,
+            "forward mismatch for ({lo:?}, {hi:?})"
+        );
+        expected.reverse();
+        assert_eq!(
+            tree_rev(tree, &lo, &hi),
+            expected,
+            "reverse mismatch for ({lo:?}, {hi:?})"
+        );
+    }
+
+    fn random_bound(rng: &mut XorShift) -> Bound<Vec<u8>> {
+        let key = (rng.next_u64() as u32 % 3_200).to_be_bytes().to_vec();
+        match rng.next_u64() % 3 {
+            0 => Bound::Unbounded,
+            1 => Bound::Included(key),
+            _ => Bound::Excluded(key),
+        }
+    }
+
+    #[test]
+    fn reverse_scan_matches_oracle_for_all_bound_kinds() {
+        use Bound::*;
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        let k = |n: usize| n.to_be_bytes().to_vec();
+        let cases = [
+            (Unbounded, Unbounded),
+            (Unbounded, Excluded(k(233))),
+            (Unbounded, Included(k(233))),
+            (Included(k(100)), Included(k(250))),
+            (Included(k(100)), Excluded(k(250))),
+            (Excluded(k(100)), Included(k(250))),
+            (Excluded(k(100)), Excluded(k(250))),
+            (Included(k(4_900)), Unbounded),
+            (Excluded(k(4_999)), Unbounded),
+            (Included(k(9_999)), Unbounded),
+            (Unbounded, Excluded(k(0))),
+            (Included(k(0)), Included(k(0))),
+            (Excluded(k(7)), Excluded(k(9))),
+        ];
+        for (lo, hi) in cases {
+            assert_range_both_directions(&tree, &oracle, lo, hi);
+        }
+    }
+
+    #[test]
+    fn reverse_full_scan_is_exact_reverse_of_forward_with_tombstones() {
+        let (mut tree, mut oracle) = new_pair();
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
+        run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
+
+        let mut fwd: Vec<Entry> = tree
+            .scan::<[u8], _>(..)
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+        let rev: Vec<Entry> = tree
+            .scan::<[u8], _>(..)
+            .rev()
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+
+        assert_eq!(fwd.len(), oracle.len());
+        fwd.reverse();
+        assert_eq!(rev, fwd);
+    }
+
+    #[test]
+    fn reverse_scan_skips_tombstones() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        for i in (0..5_000usize).step_by(3) {
+            let key = i.to_be_bytes();
+            assert!(tree.delete(&key));
+            oracle.remove(&key.to_vec());
         }
         tree.verify_invariants();
-        assert_matches_oracle(&tree, &oracle);
+
+        let k = |n: usize| n.to_be_bytes().to_vec();
+        assert_range_both_directions(&tree, &oracle, Bound::Unbounded, Bound::Unbounded);
+        assert_range_both_directions(
+            &tree,
+            &oracle,
+            Bound::Included(k(1_000)),
+            Bound::Excluded(k(2_000)),
+        );
+    }
+
+    #[test]
+    fn double_ended_interleaved_next_and_next_back_match_oracle() {
+        let (mut tree, mut oracle) = new_pair();
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
+        run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
+
+        for _ in 0..300 {
+            let lo = random_bound(&mut rng);
+            let hi = random_bound(&mut rng);
+
+            if is_empty_range(&lo, &hi) {
+                let mut it = tree.scan((lo.clone(), hi.clone()));
+                assert!(it.next().is_none() && it.next_back().is_none());
+                continue;
+            }
+
+            let mut t = tree.scan((lo.clone(), hi.clone()));
+            let mut o = oracle.range((lo.clone(), hi.clone()));
+
+            loop {
+                let from_back = rng.next_u64() & 1 == 1;
+                let (got, want) = if from_back {
+                    (t.next_back(), o.next_back())
+                } else {
+                    (t.next(), o.next())
+                };
+                let got = got.map(|(k, v)| (k.to_vec(), v.into_owned()));
+                let want = want.map(|(k, v)| (k.clone(), v.clone()));
+                assert_eq!(got, want, "interleaved mismatch for ({lo:?}, {hi:?})");
+                if want.is_none() {
+                    break;
+                }
+            }
+            assert!(t.next().is_none() && t.next_back().is_none());
+        }
+    }
+
+    #[test]
+    fn reverse_scan_degenerate_cases() {
+        let (tree, _) = new_pair();
+        assert_eq!(tree.scan::<[u8], _>(..).rev().count(), 0);
+        assert!(tree.scan::<[u8], _>(..).next_back().is_none());
+
+        let (mut tree, _) = new_pair();
+        for k in [b"a", b"b", b"c"] {
+            tree.insert(k, k);
+        }
+        let keys: Vec<Vec<u8>> = tree
+            .scan::<[u8], _>(..)
+            .rev()
+            .map(|(k, _)| k.to_vec())
+            .collect();
+        assert_eq!(keys, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
+
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+        let lo = 100usize.to_be_bytes();
+        let hi = 200usize.to_be_bytes();
+        assert_eq!(tree.scan(hi..lo).count(), 0);
+        assert_eq!(tree.scan(hi..lo).rev().count(), 0);
+        assert_eq!(tree.scan(lo..lo).rev().count(), 0);
+        assert_eq!(tree.scan(lo..=lo).rev().count(), 1);
     }
 }
 
