@@ -10,7 +10,7 @@ use std::ops::{Deref, DerefMut, RangeBounds};
 
 type PageId = u32;
 
-const PAGE_SIZE: usize = 128;
+const PAGE_SIZE: usize = 4096;
 const NULL_PAGE_ID: u32 = u32::MAX;
 const PAGE_HEADER_SIZE: usize = 24;
 const SLOT_SIZE: usize = 12;
