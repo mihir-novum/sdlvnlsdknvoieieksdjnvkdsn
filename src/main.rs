@@ -90,6 +90,12 @@ struct PageHeader {
 }
 
 impl PageHeader {
+    const SLOT_COUNT: usize = 12;
+    const FREE_START: usize = 14;
+    const FREE_END: usize = 16;
+    const LEFTMOST_CHILD: usize = 18;
+    const TOMBSTONE_COUNT: usize = 22;
+
     fn new(page_type: PageType) -> Self {
         Self::with_capacity(page_type, PAGE_SIZE)
     }
@@ -105,6 +111,27 @@ impl PageHeader {
             free_end: cap as u16,
             leftmost_child: NULL_PAGE_ID,
             tombstone_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn raw_u16<const CAP: usize>(raw: &RawPage<CAP>, at: usize) -> u16 {
+        u16::from_le_bytes([raw.0[at], raw.0[at + 1]])
+    }
+
+    #[inline(always)]
+    fn raw_u32<const CAP: usize>(raw: &RawPage<CAP>, at: usize) -> u32 {
+        u32::from_le_bytes([raw.0[at], raw.0[at + 1], raw.0[at + 2], raw.0[at + 3]])
+    }
+
+    #[inline(always)]
+    fn peek_page_type<const CAP: usize>(raw: &RawPage<CAP>) -> Result<PageType, PageHeaderError> {
+        if raw.0[0..3] != *b"BTP" {
+            return Err(PageHeaderError::InvalidMagicNumber);
+        }
+        match PageType::from(raw.0[3]) {
+            PageType::Invalid => Err(PageHeaderError::InvalidPageType),
+            t => Ok(t),
         }
     }
 
@@ -400,11 +427,9 @@ impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
 
 impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
-        let header = PageHeader::read(&*raw)?;
-        if header.page_type != PageType::Leaf {
+        if PageHeader::peek_page_type(&*raw)? != PageType::Leaf {
             return Err(PageHeaderError::InvalidPageType);
         }
-
         Ok(Self(raw))
     }
 
@@ -422,17 +447,17 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     }
 
     fn slot_count(&self) -> usize {
-        self.header().slot_count as usize
+        PageHeader::raw_u16(self.raw(), PageHeader::SLOT_COUNT) as usize
     }
 
     fn live_slot_count(&self) -> usize {
-        let header = self.header();
-        header.slot_count as usize - header.tombstone_count as usize
+        PageHeader::raw_u16(self.raw(), PageHeader::SLOT_COUNT) as usize
+            - PageHeader::raw_u16(self.raw(), PageHeader::TOMBSTONE_COUNT) as usize
     }
 
     fn free_space(&self) -> usize {
-        let header = self.header();
-        (header.free_end - header.free_start) as usize
+        (PageHeader::raw_u16(self.raw(), PageHeader::FREE_END)
+            - PageHeader::raw_u16(self.raw(), PageHeader::FREE_START)) as usize
     }
 
     fn read_slot(&self, idx: usize) -> LeafSlot {
@@ -764,11 +789,9 @@ struct InternalPage<P, const CAP: usize = PAGE_SIZE>(P);
 
 impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
-        let header = PageHeader::read(&*raw)?;
-        if header.page_type != PageType::Internal {
+        if PageHeader::peek_page_type(&*raw)? != PageType::Internal {
             return Err(PageHeaderError::InvalidPageType);
         }
-
         Ok(Self(raw))
     }
 
@@ -786,21 +809,14 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     }
 
     fn slot_count(&self) -> usize {
-        self.header().slot_count as usize
+        PageHeader::raw_u16(self.raw(), PageHeader::SLOT_COUNT) as usize
     }
 
     fn free_space(&self) -> usize {
-        let header = self.header();
-        debug_assert!(
-            header.free_end >= header.free_start,
-            "corrupt header ({:?}): free_start={}, free_end={}, slots={}, tombstones={}",
-            header.page_type,
-            header.free_start,
-            header.free_end,
-            header.slot_count,
-            header.tombstone_count
-        );
-        header.free_end as usize - header.free_start as usize
+        let free_start = PageHeader::raw_u16(self.raw(), PageHeader::FREE_START);
+        let free_end = PageHeader::raw_u16(self.raw(), PageHeader::FREE_END);
+        debug_assert!(free_end >= free_start, "corrupt internal header");
+        (free_end - free_start) as usize
     }
 
     fn read_slot(&self, idx: usize) -> InternalSlot {
@@ -831,7 +847,7 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
     }
 
     fn leftmost_child(&self) -> PageId {
-        self.header().leftmost_child
+        PageHeader::raw_u32(self.raw(), PageHeader::LEFTMOST_CHILD)
     }
 
     fn child_at(&self, idx: usize) -> PageId {
@@ -999,8 +1015,7 @@ enum Page<P, const CAP: usize = PAGE_SIZE> {
 
 impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> Page<P, CAP> {
     fn open(raw: P) -> Result<Self, PageHeaderError> {
-        let header = PageHeader::read(&*raw)?;
-        match header.page_type {
+        match PageHeader::peek_page_type(&*raw)? {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
             PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
             PageType::Invalid | PageType::Free | PageType::Overflow => {
