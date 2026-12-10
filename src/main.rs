@@ -2850,4 +2850,20 @@ mod tests {
     }
 }
 
-fn main() {}
+fn main() -> std::io::Result<()> {
+    {
+        let mut tree = BTree::open("data.db", 1024)?;
+        tree.insert(b"user:1", b"Alice");
+        tree.insert(b"user:2", b"Bob");
+        tree.flush()?;
+    }
+
+    {
+        let tree = BTree::open("data.db", 1024)?;
+        println!("user:1 = {:?}", tree.get(b"user:1").map(|v| String::from_utf8_lossy(&v).into_owned()));
+        for (k, v) in tree.scan::<[u8], _>(..) {
+            println!("{:?} => {:?}", String::from_utf8_lossy(&k), String::from_utf8_lossy(&v));
+        }
+    }
+    Ok(())
+}
