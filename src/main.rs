@@ -62,7 +62,7 @@ struct PageHeader {
     slot_count: u16,        // 2bytes
     free_start: u16,        // 2bytes
     free_end: u16,          // 2bytes
-    _reserved: [u8; 2],     // 2bytes reserved
+    tombstone_count: u16,   // 2bytes
 }
 
 impl PageHeader {
@@ -80,7 +80,7 @@ impl PageHeader {
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: cap as u16,
             leftmost_child: NULL_PAGE_ID,
-            _reserved: [0u8; 2],
+            tombstone_count: 0,
         }
     }
 
@@ -93,7 +93,7 @@ impl PageHeader {
         buf.0[14..16].copy_from_slice(&self.free_start.to_le_bytes());
         buf.0[16..18].copy_from_slice(&self.free_end.to_le_bytes());
         buf.0[18..22].copy_from_slice(&self.leftmost_child.to_le_bytes());
-        buf.0[22..24].copy_from_slice(&self._reserved);
+        buf.0[22..24].copy_from_slice(&self.tombstone_count.to_le_bytes());
     }
 
     fn read<const CAP: usize>(buf: &RawPage<CAP>) -> Result<Self, PageHeaderError> {
@@ -144,9 +144,11 @@ impl PageHeader {
                     .try_into()
                     .map_err(|_| PageHeaderError::FailedToReadHeader)?,
             ),
-            _reserved: buf.0[22..24]
-                .try_into()
-                .map_err(|_| PageHeaderError::FailedToReadHeader)?,
+            tombstone_count: u16::from_le_bytes(
+                buf.0[22..24]
+                    .try_into()
+                    .map_err(|_| PageHeaderError::FailedToReadHeader)?,
+            ),
         })
     }
 
@@ -254,6 +256,8 @@ struct LeafSlot {
 }
 
 impl LeafSlot {
+    const FLAG_TOMBSTONE: u8 = 1 << 0;
+
     fn read(buf: &[u8]) -> Self {
         Self {
             offset: u16::from_le_bytes(buf[0..2].try_into().unwrap()),
@@ -279,6 +283,11 @@ impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
     fn into_val(self, key: &[u8]) -> Option<&'a [u8]> {
         let idx = self.binary_search(key).ok()?;
         let slot = self.read_slot(idx);
+
+        if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+            return None;
+        }
+
         let start = slot.offset as usize + slot.key_len as usize;
         let end = start + slot.val_len as usize;
         Some(&(self.0).0[start..end])
@@ -321,6 +330,11 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
         self.header().slot_count as usize
     }
 
+    fn live_slot_count(&self) -> usize {
+        let header = self.header();
+        header.slot_count as usize - header.tombstone_count as usize
+    }
+
     fn free_space(&self) -> usize {
         let header = self.header();
         (header.free_end - header.free_start) as usize
@@ -361,7 +375,14 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     }
 
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.binary_search(key).ok().map(|idx| self.val_at(idx))
+        let idx = self.binary_search(key).ok()?;
+
+        let slot = self.read_slot(idx);
+        if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+            return None;
+        }
+
+        Some(self.val_at(idx))
     }
 }
 
@@ -385,24 +406,42 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
         let payload_len = key.len() + val.len();
 
         match self.binary_search(key) {
-            Ok(idx) => {
+            Ok(mut idx) => {
                 let mut slot = self.read_slot(idx);
                 let old_val_len = slot.val_len as usize;
+                let is_tombstone = slot.flags & LeafSlot::FLAG_TOMBSTONE != 0;
 
                 if val.len() <= old_val_len {
                     let val_start = (slot.offset + slot.key_len) as usize;
                     self.bytes_mut()[val_start..val_start + val.len()].copy_from_slice(val);
                     slot.val_len = val.len() as u16;
+                    slot.flags &= !LeafSlot::FLAG_TOMBSTONE;
                     self.write_slot(idx, slot);
+
+                    if is_tombstone {
+                        let mut header = self.header();
+                        header.tombstone_count -= 1;
+                        header.write(self.raw_mut());
+                    }
+
                     return Ok(());
                 }
 
                 if self.free_space() < payload_len {
+                    if is_tombstone {
+                        self.remove_slot_raw(idx, true);
+                        self.compact();
+                        return self.insert(key, val);
+                    }
+
                     self.compact();
                     if self.free_space() < payload_len {
                         return Err(PageError::PageFull);
                     }
 
+                    idx = self
+                        .binary_search(key)
+                        .expect("live key must survive compact");
                     slot = self.read_slot(idx);
                 }
 
@@ -414,15 +453,19 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                 self.bytes_mut()[new_free_end + key.len()..old_free_end].copy_from_slice(val);
 
                 header.free_end = new_free_end as u16;
+                if is_tombstone {
+                    header.tombstone_count -= 1;
+                }
                 header.write(self.raw_mut());
 
                 slot.offset = new_free_end as u16;
                 slot.val_len = val.len() as u16;
+                slot.flags &= !LeafSlot::FLAG_TOMBSTONE;
                 self.write_slot(idx, slot);
 
                 Ok(())
             }
-            Err(idx) => {
+            Err(mut idx) => {
                 let needed = SLOT_SIZE + payload_len;
 
                 if self.free_space() < needed {
@@ -430,6 +473,8 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                     if self.free_space() < needed {
                         return Err(PageError::PageFull);
                     }
+
+                    idx = self.binary_search(key).unwrap_err();
                 }
 
                 let mut header = self.header();
@@ -474,8 +519,34 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
             Err(_) => return false,
         };
 
+        let mut slot = self.read_slot(idx);
+
+        if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+            return false;
+        }
+
+        slot.flags |= LeafSlot::FLAG_TOMBSTONE;
+        self.write_slot(idx, slot);
+
+        let mut header = self.header();
+        header.tombstone_count += 1;
+
+        if header.tombstone_count == header.slot_count {
+            header.slot_count = 0;
+            header.tombstone_count = 0;
+            header.free_start = PAGE_HEADER_SIZE as u16;
+            header.free_end = CAP as u16;
+        }
+
+        header.write(self.raw_mut());
+
+        true
+    }
+
+    fn remove_slot_raw(&mut self, idx: usize, is_tombstone: bool) {
         let mut header = self.header();
         let slot_count = header.slot_count as usize;
+        debug_assert!(idx < slot_count);
 
         if idx + 1 < slot_count {
             let src_start = PAGE_HEADER_SIZE + (idx + 1) * SLOT_SIZE;
@@ -492,10 +563,10 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
 
         header.slot_count -= 1;
         header.free_start -= SLOT_SIZE as u16;
-
+        if is_tombstone {
+            header.tombstone_count -= 1;
+        }
         header.write(self.raw_mut());
-
-        true
     }
 
     fn compact(&mut self) {
@@ -503,11 +574,17 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
         let slot_count = header.slot_count as usize;
         let old_bytes = self.bytes();
 
-        let mut scratch: RawPage<PAGE_SIZE> = RawPage::new();
-        let mut write_end = PAGE_SIZE;
+        let mut scratch: RawPage<CAP> = RawPage::new();
+        let mut write_end = CAP;
+        let mut write_slot_idx = 0usize;
 
         for i in 0..slot_count {
             let old_slot = self.read_slot(i);
+
+            if old_slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+                continue;
+            }
+
             let payload_len = old_slot.key_len as usize + old_slot.val_len as usize;
             let src_start = old_slot.offset as usize;
             let src_end = src_start + payload_len;
@@ -522,10 +599,14 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                 ..old_slot
             };
 
-            let slot_start = PAGE_HEADER_SIZE + i * SLOT_SIZE;
+            let slot_start = PAGE_HEADER_SIZE + write_slot_idx * SLOT_SIZE;
             new_slot.write(&mut scratch.0[slot_start..slot_start + SLOT_SIZE]);
+            write_slot_idx += 1;
         }
 
+        header.slot_count = write_slot_idx as u16;
+        header.tombstone_count = 0;
+        header.free_start = (PAGE_HEADER_SIZE + write_slot_idx * SLOT_SIZE) as u16;
         header.free_end = write_end as u16;
         header.write(&mut scratch);
 
@@ -757,8 +838,8 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
         let slot_count = header.slot_count as usize;
         let old_bytes = self.bytes();
 
-        let mut scratch: RawPage<PAGE_SIZE> = RawPage::new();
-        let mut write_end = PAGE_SIZE;
+        let mut scratch: RawPage<CAP> = RawPage::new();
+        let mut write_end = CAP;
 
         for i in 0..slot_count {
             let old_slot = self.read_slot(i);
@@ -930,7 +1011,7 @@ impl BTree {
                     if !leaf.delete(key) {
                         return false;
                     }
-                    if leaf.slot_count() > 0 || curr == self.root {
+                    if leaf.live_slot_count() > 0 || curr == self.root {
                         return true;
                     }
                     break;
@@ -1038,6 +1119,10 @@ impl BTree {
             let left = LeafPage::open(self.arena.get(left_id)).unwrap();
             let hdr = left.header();
             for i in 0..left.slot_count() {
+                if left.read_slot(i).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+                    continue;
+                }
+
                 scratch
                     .insert(left.key_at(i), left.val_at(i))
                     .expect("scratch page always fits");
@@ -1055,13 +1140,18 @@ impl BTree {
                 SLOT_SIZE + s.key_len as usize + s.val_len as usize
             })
             .sum();
+        let usable = PAGE_SIZE - PAGE_HEADER_SIZE;
         let half = total_bytes / 2;
         let mut left_bytes = 0;
         let mut mid = 1;
         for i in 0..count {
             let s = scratch.read_slot(i);
             let sz = SLOT_SIZE + s.key_len as usize + s.val_len as usize;
-            if i >= 1 && left_bytes + sz > half {
+            let right_bytes = total_bytes - left_bytes;
+
+            if i >= 1
+                && (left_bytes + sz > usable || (left_bytes + sz > half && right_bytes <= usable))
+            {
                 mid = i;
                 break;
             }
@@ -1146,11 +1236,18 @@ impl BTree {
             .sum();
         let half = total_bytes / 2;
         let max_mid = count.saturating_sub(2).max(1);
-
+        let usable = PAGE_SIZE - PAGE_HEADER_SIZE;
         let mut left_bytes = 0;
         let mut mid = 1;
         for i in 0..count {
             let sz = SLOT_SIZE + scratch.read_slot(i).key_len as usize;
+            let right_bytes = total_bytes - left_bytes - sz;
+            if i >= 1
+                && (left_bytes + sz > usable || (left_bytes + sz > half && right_bytes <= usable))
+            {
+                mid = i;
+                break;
+            }
             if i >= 1 && left_bytes + sz > half {
                 mid = i;
                 break;
@@ -1223,6 +1320,7 @@ where
                 continue;
             }
 
+            let is_tombstone = leaf.read_slot(self.slot_idx).flags & LeafSlot::FLAG_TOMBSTONE != 0;
             let (k, v) = leaf.into_entry(self.slot_idx);
             let in_bounds = match self.range.end_bound() {
                 Bound::Included(end) => k <= end.as_ref(),
@@ -1236,6 +1334,11 @@ where
             }
 
             self.slot_idx += 1;
+
+            if is_tombstone {
+                continue;
+            }
+
             return Some((k, v));
         }
     }
@@ -1277,7 +1380,6 @@ fn main() {
 
     assert_eq!(tree.delete(b"hello"), true);
     assert_eq!(tree.get(b"hello"), None);
-
 
     println!("All BTree tests passed!");
 }
