@@ -951,19 +951,6 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> 
         self.delete_slot(idx);
     }
 
-    fn replace_child(&mut self, old_child: PageId, new_child: PageId) {
-        if self.leftmost_child() == old_child {
-            self.set_leftmost_child(new_child);
-            return;
-        }
-        let idx = (0..self.slot_count())
-            .find(|&i| self.child_at(i) == old_child)
-            .expect("old_child must exist in grandparent");
-        let mut slot = self.read_slot(idx);
-        slot.child = new_child;
-        self.write_slot(idx, slot);
-    }
-
     fn compact(&mut self) {
         let mut header = self.header();
         let slot_count = header.slot_count as usize;
@@ -1215,29 +1202,40 @@ impl BTree {
         }
         self.arena.free(curr);
 
-        depth -= 1;
-        let parent_id = path[depth];
-
-        let survivor_to_collapse = {
-            let mut parent = InternalPage::open(self.arena.get_mut(parent_id)).unwrap();
-            parent.delete_child(curr);
-            if parent.slot_count() == 0 {
-                Some(parent.leftmost_child())
-            } else {
-                None
-            }
-        };
-
-        if let Some(survivor) = survivor_to_collapse {
+        let mut child = curr;
+        loop {
             if depth == 0 {
-                self.root = survivor;
-            } else {
-                let grandparent_id = path[depth - 1];
-                let mut grandparent =
-                    InternalPage::open(self.arena.get_mut(grandparent_id)).unwrap();
-                grandparent.replace_child(parent_id, survivor);
+                self.root = self.arena.alloc(PageType::Leaf);
+                return true;
             }
-            self.arena.free(parent_id);
+            depth -= 1;
+            let parent_id = path[depth];
+
+            let parent_had_only_this_child = {
+                let parent = InternalPage::open(self.arena.get(parent_id)).unwrap();
+                parent.slot_count() == 0
+            };
+            if parent_had_only_this_child {
+                self.arena.free(parent_id);
+                child = parent_id;
+                continue;
+            }
+
+            InternalPage::open(self.arena.get_mut(parent_id))
+                .unwrap()
+                .delete_child(child);
+            break;
+        }
+
+        loop {
+            let only_child = match Page::open(self.arena.get(self.root)).unwrap() {
+                Page::Internal(p) if p.slot_count() == 0 => Some(p.leftmost_child()),
+                _ => None,
+            };
+            let Some(c) = only_child else { break };
+            let old_root = self.root;
+            self.root = c;
+            self.arena.free(old_root);
         }
 
         true
@@ -1721,7 +1719,10 @@ impl BTree {
             Page::Internal(internal) => {
                 let hdr = internal.header();
                 let count = hdr.slot_count as usize;
-                assert!(count >= 1, "uncollapsed 1-child internal page {id}");
+                assert!(
+                    id != root_id || count >= 1,
+                    "root internal page {id} has a single child and must be collapsed"
+                );
                 assert_eq!(
                     hdr.free_start as usize,
                     PAGE_HEADER_SIZE + count * SLOT_SIZE
@@ -1746,13 +1747,18 @@ impl BTree {
                     }
                 }
 
+                let leftmost_hi = if count > 0 {
+                    Some(internal.key_at(0))
+                } else {
+                    max_bound
+                };
                 Self::verify_node(
                     arena,
                     root_id,
                     internal.leftmost_child(),
                     depth + 1,
                     min_bound,
-                    Some(internal.key_at(0)),
+                    leftmost_hi,
                     leaf_depth,
                     dfs_leaves,
                     visited,
