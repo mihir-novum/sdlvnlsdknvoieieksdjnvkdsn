@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, Bound};
+use std::collections::{Bound, HashSet};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, RangeBounds};
 
@@ -10,6 +11,16 @@ const NULL_PAGE_ID: u32 = u32::MAX;
 const PAGE_HEADER_SIZE: usize = 24;
 const SLOT_SIZE: usize = 8;
 const SCRATCH_SIZE: usize = PAGE_SIZE * 2;
+const OVERFLOW_CHUNK_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
+const OVERFLOW_STUB_SIZE: usize = 8;
+const MAX_KEY_SIZE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 4;
+const MAX_INLINE_VAL_SIZE: usize =
+    (PAGE_SIZE - PAGE_HEADER_SIZE) / 2 - SLOT_SIZE - MAX_KEY_SIZE;
+
+const _: () = assert!(
+    SLOT_SIZE + MAX_KEY_SIZE + MAX_INLINE_VAL_SIZE <= (PAGE_SIZE - PAGE_HEADER_SIZE) / 2,
+    "max leaf entry must be <= half a page, or 2-way splits can fail"
+);
 
 #[derive(Debug, Clone, Copy)]
 #[repr(align(64))]
@@ -28,6 +39,7 @@ enum PageType {
     Internal = 1,
     Leaf = 2,
     Free = 3,
+    Overflow = 4,
 }
 
 impl From<u8> for PageType {
@@ -37,9 +49,23 @@ impl From<u8> for PageType {
             1 => PageType::Internal,
             2 => PageType::Leaf,
             3 => PageType::Free,
+            4 => PageType::Overflow,
             _ => PageType::Invalid,
         }
     }
+}
+
+fn encode_overflow_stub(head: PageId, total_len: usize) -> [u8; OVERFLOW_STUB_SIZE] {
+    let mut stub = [0u8; OVERFLOW_STUB_SIZE];
+    stub[0..4].copy_from_slice(&head.to_le_bytes());
+    stub[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    stub
+}
+
+fn decode_overflow_stub(stub: &[u8]) -> (PageId, usize) {
+    let head = PageId::from_le_bytes(stub[0..4].try_into().unwrap());
+    let total_len = u32::from_le_bytes(stub[4..8].try_into().unwrap()) as usize;
+    (head, total_len)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,10 +196,16 @@ impl PageArena {
         }
     }
 
+    fn live_pages(&self) -> usize {
+        self.pages.len() - self.freelist.len()
+    }
+
     fn alloc(&mut self, page_type: PageType) -> PageId {
         assert!(
-            page_type == PageType::Leaf || page_type == PageType::Internal,
-            "can only allocate Leaf or Internal pages"
+            page_type == PageType::Leaf
+                || page_type == PageType::Internal
+                || page_type == PageType::Overflow,
+            "can only allocate Leaf, Internal or Overflow pages"
         );
 
         let header = PageHeader::new(page_type);
@@ -207,6 +239,51 @@ impl PageArena {
         self.pages.push(page);
 
         page_id
+    }
+
+    fn alloc_overflow_chain(&mut self, val: &[u8]) -> PageId {
+        let mut next_id = NULL_PAGE_ID;
+
+        for chunk in val.chunks(OVERFLOW_CHUNK_SIZE).rev() {
+            let id = self.alloc(PageType::Overflow);
+            let raw = self.get_mut(id);
+            raw.0[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+
+            let mut hdr = PageHeader::new(PageType::Overflow);
+            hdr.slot_count = chunk.len() as u16;
+            hdr.next_page = next_id;
+            hdr.write(raw);
+
+            next_id = id;
+        }
+
+        next_id
+    }
+
+    fn read_overflow_chain(&self, mut curr: PageId, total_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(total_len);
+        while curr != NULL_PAGE_ID {
+            let raw = self.get(curr);
+            let hdr = PageHeader::read(raw).unwrap();
+            debug_assert_eq!(hdr.page_type, PageType::Overflow);
+            let len = hdr.slot_count as usize;
+            out.extend_from_slice(&raw.0[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + len]);
+            curr = hdr.next_page;
+        }
+        debug_assert_eq!(out.len(), total_len);
+        out
+    }
+
+    fn free_overflow_chain(&mut self, mut curr: PageId) {
+        while curr != NULL_PAGE_ID {
+            let next = {
+                let hdr = PageHeader::read(self.get(curr)).unwrap();
+                debug_assert_eq!(hdr.page_type, PageType::Overflow);
+                hdr.next_page
+            };
+            self.free(curr);
+            curr = next;
+        }
     }
 
     fn get(&self, id: PageId) -> &RawPage {
@@ -257,6 +334,7 @@ struct LeafSlot {
 
 impl LeafSlot {
     const FLAG_TOMBSTONE: u8 = 1 << 0;
+    const FLAG_OVERFLOW: u8 = 1 << 1;
 
     fn read(buf: &[u8]) -> Self {
         Self {
@@ -279,27 +357,46 @@ impl LeafSlot {
 
 struct LeafPage<P, const CAP: usize = PAGE_SIZE>(P);
 
+enum LeafVal<'a> {
+    Inline(&'a [u8]),
+    Overflow { head: PageId, total_len: usize },
+}
+
 impl<'a, const CAP: usize> LeafPage<&'a RawPage<CAP>, CAP> {
-    fn into_val(self, key: &[u8]) -> Option<&'a [u8]> {
+    fn into_val_ref(self, key: &[u8]) -> Option<LeafVal<'a>> {
         let idx = self.binary_search(key).ok()?;
         let slot = self.read_slot(idx);
-
         if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
             return None;
         }
-
         let start = slot.offset as usize + slot.key_len as usize;
         let end = start + slot.val_len as usize;
-        Some(&(self.0).0[start..end])
+        let slice = &(self.0).0[start..end];
+
+        if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
+            let (head, total_len) = decode_overflow_stub(slice);
+            Some(LeafVal::Overflow { head, total_len })
+        } else {
+            Some(LeafVal::Inline(slice))
+        }
     }
 
-    fn into_entry(self, idx: usize) -> (&'a [u8], &'a [u8]) {
+    fn into_entry_ref(self, idx: usize) -> (&'a [u8], LeafVal<'a>) {
         let slot = self.read_slot(idx);
         let k_start = slot.offset as usize;
         let k_end = k_start + slot.key_len as usize;
         let v_end = k_end + slot.val_len as usize;
         let bytes = &(self.0).0;
-        (&bytes[k_start..k_end], &bytes[k_end..v_end])
+        let key = &bytes[k_start..k_end];
+        let val_slice = &bytes[k_end..v_end];
+
+        let val = if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
+            let (head, total_len) = decode_overflow_stub(val_slice);
+            LeafVal::Overflow { head, total_len }
+        } else {
+            LeafVal::Inline(val_slice)
+        };
+        (key, val)
     }
 }
 
@@ -403,19 +500,32 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
     }
 
     fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+        self.insert_with_flags(key, val, 0).map(|_| ())
+    }
+
+    fn insert_with_flags(
+        &mut self,
+        key: &[u8],
+        val: &[u8],
+        new_flags: u8,
+    ) -> Result<Option<PageId>, PageError> {
         let payload_len = key.len() + val.len();
 
         match self.binary_search(key) {
             Ok(mut idx) => {
                 let mut slot = self.read_slot(idx);
-                let old_val_len = slot.val_len as usize;
                 let is_tombstone = slot.flags & LeafSlot::FLAG_TOMBSTONE != 0;
+                let old_overflow = if !is_tombstone && (slot.flags & LeafSlot::FLAG_OVERFLOW != 0) {
+                    Some(decode_overflow_stub(self.val_at(idx)).0)
+                } else {
+                    None
+                };
 
-                if val.len() <= old_val_len {
-                    let val_start = (slot.offset + slot.key_len) as usize;
+                if val.len() <= slot.val_len as usize {
+                    let val_start = slot.offset as usize + slot.key_len as usize;
                     self.bytes_mut()[val_start..val_start + val.len()].copy_from_slice(val);
                     slot.val_len = val.len() as u16;
-                    slot.flags &= !LeafSlot::FLAG_TOMBSTONE;
+                    slot.flags = new_flags;
                     self.write_slot(idx, slot);
 
                     if is_tombstone {
@@ -424,21 +534,34 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                         header.write(self.raw_mut());
                     }
 
-                    return Ok(());
+                    return Ok(old_overflow);
                 }
 
                 if self.free_space() < payload_len {
                     if is_tombstone {
                         self.remove_slot_raw(idx, true);
                         self.compact();
-                        return self.insert(key, val);
+                        return self.insert_with_flags(key, val, new_flags);
+                    }
+
+                    if self.live_slot_count() == 1
+                        && SLOT_SIZE + payload_len <= CAP - PAGE_HEADER_SIZE
+                    {
+                        let hdr = self.header();
+                        let mut fresh = PageHeader::with_capacity(PageType::Leaf, CAP);
+                        fresh.previous_page = hdr.previous_page;
+                        fresh.next_page = hdr.next_page;
+                        #[cfg(debug_assertions)]
+                        self.bytes_mut().fill(0);
+                        fresh.write(self.raw_mut());
+                        self.insert_with_flags(key, val, new_flags)?;
+                        return Ok(old_overflow);
                     }
 
                     self.compact();
                     if self.free_space() < payload_len {
                         return Err(PageError::PageFull);
                     }
-
                     idx = self
                         .binary_search(key)
                         .expect("live key must survive compact");
@@ -456,25 +579,25 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                 if is_tombstone {
                     header.tombstone_count -= 1;
                 }
+
                 header.write(self.raw_mut());
 
                 slot.offset = new_free_end as u16;
                 slot.val_len = val.len() as u16;
-                slot.flags &= !LeafSlot::FLAG_TOMBSTONE;
+                slot.flags = new_flags;
                 self.write_slot(idx, slot);
 
-                Ok(())
+                Ok(old_overflow)
             }
-            Err(mut idx) => {
-                let needed = SLOT_SIZE + payload_len;
 
+            Err(mut insert_idx) => {
+                let needed = SLOT_SIZE + payload_len;
                 if self.free_space() < needed {
                     self.compact();
                     if self.free_space() < needed {
                         return Err(PageError::PageFull);
                     }
-
-                    idx = self.binary_search(key).unwrap_err();
+                    insert_idx = self.binary_search(key).unwrap_err();
                 }
 
                 let mut header = self.header();
@@ -485,10 +608,9 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                 self.bytes_mut()[new_free_end + key.len()..old_free_end].copy_from_slice(val);
 
                 let old_slot_count = header.slot_count as usize;
-                if idx < old_slot_count {
-                    let src_start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+                if insert_idx < old_slot_count {
+                    let src_start = PAGE_HEADER_SIZE + insert_idx * SLOT_SIZE;
                     let src_end = PAGE_HEADER_SIZE + old_slot_count * SLOT_SIZE;
-
                     self.bytes_mut()
                         .copy_within(src_start..src_end, src_start + SLOT_SIZE);
                 }
@@ -502,45 +624,47 @@ impl<P: DerefMut<Target = RawPage<CAP>>, const CAP: usize> LeafPage<P, CAP> {
                     offset: new_free_end as u16,
                     key_len: key.len() as u16,
                     val_len: val.len() as u16,
-                    flags: 0,
+                    flags: new_flags,
                     _reserved: 0,
                 };
+                self.write_slot(insert_idx, slot);
 
-                self.write_slot(idx, slot);
-
-                Ok(())
+                Ok(None)
             }
         }
     }
 
-    fn delete(&mut self, key: &[u8]) -> bool {
+    fn delete(&mut self, key: &[u8]) -> (bool, Option<PageId>) {
         let idx = match self.binary_search(key) {
             Ok(idx) => idx,
-            Err(_) => return false,
+            Err(_) => return (false, None),
         };
 
         let mut slot = self.read_slot(idx);
-
         if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
-            return false;
+            return (false, None);
         }
 
-        slot.flags |= LeafSlot::FLAG_TOMBSTONE;
+        let overflow_head = if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
+            Some(decode_overflow_stub(self.val_at(idx)).0)
+        } else {
+            None
+        };
+
+        slot.flags = (slot.flags & !LeafSlot::FLAG_OVERFLOW) | LeafSlot::FLAG_TOMBSTONE;
         self.write_slot(idx, slot);
 
         let mut header = self.header();
         header.tombstone_count += 1;
-
         if header.tombstone_count == header.slot_count {
             header.slot_count = 0;
             header.tombstone_count = 0;
             header.free_start = PAGE_HEADER_SIZE as u16;
             header.free_end = CAP as u16;
         }
-
         header.write(self.raw_mut());
 
-        true
+        (true, overflow_head)
     }
 
     fn remove_slot_raw(&mut self, idx: usize, is_tombstone: bool) {
@@ -669,7 +793,16 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> InternalPage<P, CAP> {
 
     fn free_space(&self) -> usize {
         let header = self.header();
-        (header.free_end - header.free_start) as usize
+        debug_assert!(
+            header.free_end >= header.free_start,
+            "corrupt header ({:?}): free_start={}, free_end={}, slots={}, tombstones={}",
+            header.page_type,
+            header.free_start,
+            header.free_end,
+            header.slot_count,
+            header.tombstone_count
+        );
+        header.free_end as usize - header.free_start as usize
     }
 
     fn read_slot(&self, idx: usize) -> InternalSlot {
@@ -885,7 +1018,9 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> Page<P, CAP> {
         match header.page_type {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
             PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
-            PageType::Invalid | PageType::Free => Err(PageHeaderError::InvalidPageType),
+            PageType::Invalid | PageType::Free | PageType::Overflow => {
+                Err(PageHeaderError::InvalidPageType)
+            }
         }
     }
 }
@@ -947,20 +1082,38 @@ impl BTree {
         Self { arena, root }
     }
 
-    fn get(&self, key: &[u8]) -> Option<&[u8]> {
+    fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
         let mut curr = self.root;
-
         loop {
             match Page::open(self.arena.get(curr)).unwrap() {
-                Page::Leaf(leaf) => return leaf.into_val(key),
-                Page::Internal(internal) => {
-                    curr = internal.lookup_child(key);
+                Page::Internal(internal) => curr = internal.lookup_child(key),
+                Page::Leaf(leaf) => {
+                    return leaf.into_val_ref(key).map(|v| match v {
+                        LeafVal::Inline(slice) => Cow::Borrowed(slice),
+                        LeafVal::Overflow { head, total_len } => {
+                            Cow::Owned(self.arena.read_overflow_chain(head, total_len))
+                        }
+                    });
                 }
             }
         }
     }
 
     fn insert(&mut self, key: &[u8], val: &[u8]) {
+        assert!(
+            key.len() <= MAX_KEY_SIZE,
+            "key len should be <= {MAX_KEY_SIZE}"
+        );
+
+        let mut stub_buf = [0u8; OVERFLOW_STUB_SIZE];
+        let (val_slice, flags): (&[u8], u8) = if val.len() > MAX_INLINE_VAL_SIZE {
+            let head = self.arena.alloc_overflow_chain(val);
+            stub_buf = encode_overflow_stub(head, val.len());
+            (&stub_buf, LeafSlot::FLAG_OVERFLOW)
+        } else {
+            (val, 0)
+        };
+
         let mut path = [NULL_PAGE_ID; 32];
         let mut depth = 0usize;
         let mut curr = self.root;
@@ -972,17 +1125,19 @@ impl BTree {
                     depth += 1;
                     curr = internal.lookup_child(key);
                 }
-                Page::Leaf(mut leaf) => {
-                    if leaf.insert(key, val).is_ok() {
+                Page::Leaf(mut leaf) => match leaf.insert_with_flags(key, val_slice, flags) {
+                    Ok(old_overflow) => {
+                        if let Some(old_head) = old_overflow {
+                            self.arena.free_overflow_chain(old_head);
+                        }
                         return;
                     }
-
-                    break;
-                }
+                    Err(_) => break,
+                },
             }
         }
 
-        let mut carry = Some(self.split_leaf(curr, key, val));
+        let mut carry = Some(self.split_leaf(curr, key, val_slice, flags));
 
         while let Some((sep_key, right_id)) = carry.take() {
             let parent_id = if depth == 0 {
@@ -1025,10 +1180,18 @@ impl BTree {
                     curr = internal.lookup_child(key);
                 }
                 Page::Leaf(mut leaf) => {
-                    if !leaf.delete(key) {
+                    let (deleted, overflow_head) = leaf.delete(key);
+                    if !deleted {
                         return false;
                     }
-                    if leaf.live_slot_count() > 0 || curr == self.root {
+
+                    let keep_leaf = leaf.live_slot_count() > 0 || curr == self.root;
+
+                    if let Some(head) = overflow_head {
+                        self.arena.free_overflow_chain(head);
+                    }
+
+                    if keep_leaf {
                         return true;
                     }
                     break;
@@ -1127,6 +1290,7 @@ impl BTree {
         left_id: PageId,
         new_key: &[u8],
         new_val: &[u8],
+        new_flags: u8,
     ) -> (StackKey, PageId) {
         let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
         PageHeader::with_capacity(PageType::Leaf, SCRATCH_SIZE).write(&mut scratch_raw);
@@ -1145,22 +1309,25 @@ impl BTree {
                 SplitBias::Balanced
             };
 
-            for i in 0..left.slot_count() {
-                if left.read_slot(i).flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+            for i in 0..old_count {
+                let slot = left.read_slot(i);
+                if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
                     continue;
                 }
-
                 scratch
-                    .insert(left.key_at(i), left.val_at(i))
+                    .insert_with_flags(left.key_at(i), left.val_at(i), slot.flags)
                     .expect("scratch page always fits");
             }
             (bias, hdr.previous_page, hdr.next_page)
         };
-        scratch
-            .insert(new_key, new_val)
+
+        let replaced_overflow = scratch
+            .insert_with_flags(new_key, new_val, new_flags)
             .expect("scratch page always fits");
 
         let count = scratch.slot_count();
+        debug_assert!(count >= 2, "cannot split a leaf with < 2 live entries");
+
         let total_bytes: usize = (0..count)
             .map(|i| {
                 let s = scratch.read_slot(i);
@@ -1211,14 +1378,16 @@ impl BTree {
 
             let mut left = LeafPage::open(left_raw).unwrap();
             for i in 0..mid {
-                left.insert(scratch.key_at(i), scratch.val_at(i))
+                let slot = scratch.read_slot(i);
+                left.insert_with_flags(scratch.key_at(i), scratch.val_at(i), slot.flags)
                     .expect("left half must fit");
             }
 
             let mut right = LeafPage::open(right_raw).unwrap();
             for i in mid..count {
+                let slot = scratch.read_slot(i);
                 right
-                    .insert(scratch.key_at(i), scratch.val_at(i))
+                    .insert_with_flags(scratch.key_at(i), scratch.val_at(i), slot.flags)
                     .expect("right half must fit");
             }
         }
@@ -1228,6 +1397,10 @@ impl BTree {
             let mut next_hdr = PageHeader::read(next_raw).unwrap();
             next_hdr.previous_page = right_id;
             next_hdr.write(next_raw);
+        }
+
+        if let Some(old_head) = replaced_overflow {
+            self.arena.free_overflow_chain(old_head);
         }
 
         (sep_key, right_id)
@@ -1326,6 +1499,217 @@ impl BTree {
     }
 }
 
+impl BTree {
+    fn verify_invariants(&self) {
+        let mut visited = HashSet::new();
+        let mut dfs_leaves = Vec::new();
+        let mut leaf_depth = None;
+
+        Self::verify_node(
+            &self.arena,
+            self.root,
+            self.root,
+            0,
+            None,
+            None,
+            &mut leaf_depth,
+            &mut dfs_leaves,
+            &mut visited,
+        );
+
+        assert!(!dfs_leaves.is_empty(), "tree must have at least one leaf");
+        let mut chain = Vec::with_capacity(dfs_leaves.len());
+        let mut curr = dfs_leaves[0];
+        let mut prev = NULL_PAGE_ID;
+        while curr != NULL_PAGE_ID {
+            assert!(
+                chain.len() < dfs_leaves.len(),
+                "cycle in leaf next_page chain"
+            );
+            let leaf = LeafPage::open(self.arena.get(curr)).unwrap();
+            let hdr = leaf.header();
+            assert_eq!(
+                hdr.previous_page, prev,
+                "broken previous_page on leaf {curr}"
+            );
+            chain.push(curr);
+            prev = curr;
+            curr = hdr.next_page;
+        }
+        assert_eq!(chain, dfs_leaves, "leaf chain does not match tree leaves");
+
+        let freelist_set: HashSet<PageId> = self.arena.freelist.iter().copied().collect();
+        assert_eq!(
+            freelist_set.len(),
+            self.arena.freelist.len(),
+            "duplicate PageId in freelist"
+        );
+        assert!(
+            visited.is_disjoint(&freelist_set),
+            "page is both live in tree and in freelist"
+        );
+        assert_eq!(
+            visited.len() + freelist_set.len(),
+            self.arena.pages.len(),
+            "page leak detected: visited={} freelist={} total={}",
+            visited.len(),
+            freelist_set.len(),
+            self.arena.pages.len()
+        );
+        assert_eq!(visited.len(), self.arena.live_pages());
+    }
+
+    fn verify_node(
+        arena: &PageArena,
+        root_id: PageId,
+        id: PageId,
+        depth: usize,
+        min_bound: Option<&[u8]>,
+        max_bound: Option<&[u8]>,
+        leaf_depth: &mut Option<usize>,
+        dfs_leaves: &mut Vec<PageId>,
+        visited: &mut HashSet<PageId>,
+    ) {
+        assert!(
+            visited.insert(id),
+            "cycle or shared child pointer at page {id}"
+        );
+
+        match Page::open(arena.get(id)).unwrap() {
+            Page::Leaf(leaf) => {
+                match *leaf_depth {
+                    None => *leaf_depth = Some(depth),
+                    Some(d) => assert_eq!(depth, d, "unbalanced B+Tree leaf depth at {id}"),
+                }
+
+                let hdr = leaf.header();
+                let count = hdr.slot_count as usize;
+                assert_eq!(
+                    hdr.free_start as usize,
+                    PAGE_HEADER_SIZE + count * SLOT_SIZE
+                );
+                assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
+
+                if id != root_id {
+                    assert!(
+                        leaf.live_slot_count() >= 1,
+                        "empty non-root leaf leaked: {id}"
+                    );
+                }
+
+                let mut tombstones = 0usize;
+                for i in 0..count {
+                    let slot = leaf.read_slot(i);
+                    let start = slot.offset as usize;
+                    let end = start + slot.key_len as usize + slot.val_len as usize;
+                    assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
+
+                    let k = leaf.key_at(i);
+                    if i > 0 {
+                        assert!(
+                            leaf.key_at(i - 1) < k,
+                            "unsorted/duplicate keys in leaf {id}"
+                        );
+                    }
+                    if let Some(lo) = min_bound {
+                        assert!(k >= lo, "leaf {id} key < min_bound");
+                    }
+                    if let Some(hi) = max_bound {
+                        assert!(k < hi, "leaf {id} key >= max_bound");
+                    }
+
+                    if slot.flags & LeafSlot::FLAG_TOMBSTONE != 0 {
+                        tombstones += 1;
+                        assert_eq!(
+                            slot.flags & LeafSlot::FLAG_OVERFLOW,
+                            0,
+                            "tombstoned slot still owns overflow chain on leaf {id}"
+                        );
+                    } else if slot.flags & LeafSlot::FLAG_OVERFLOW != 0 {
+                        let (mut ov_curr, total_len) = decode_overflow_stub(leaf.val_at(i));
+                        assert!(total_len > MAX_INLINE_VAL_SIZE);
+                        let mut seen_len = 0usize;
+                        while ov_curr != NULL_PAGE_ID {
+                            assert!(
+                                visited.insert(ov_curr),
+                                "cycle/shared overflow page {ov_curr}"
+                            );
+                            let ov_raw = arena.get(ov_curr);
+                            let ov_hdr = PageHeader::read(ov_raw).unwrap();
+                            assert_eq!(ov_hdr.page_type, PageType::Overflow);
+                            seen_len += ov_hdr.slot_count as usize;
+                            ov_curr = ov_hdr.next_page;
+                        }
+                        assert_eq!(seen_len, total_len, "overflow chain length mismatch");
+                    }
+                }
+                assert_eq!(tombstones, hdr.tombstone_count as usize);
+                dfs_leaves.push(id);
+            }
+
+            Page::Internal(internal) => {
+                let hdr = internal.header();
+                let count = hdr.slot_count as usize;
+                assert!(count >= 1, "uncollapsed 1-child internal page {id}");
+                assert_eq!(
+                    hdr.free_start as usize,
+                    PAGE_HEADER_SIZE + count * SLOT_SIZE
+                );
+                assert!(hdr.free_start <= hdr.free_end && hdr.free_end as usize <= PAGE_SIZE);
+
+                for i in 0..count {
+                    let slot = internal.read_slot(i);
+                    let start = slot.offset as usize;
+                    let end = start + slot.key_len as usize;
+                    assert!(start >= hdr.free_end as usize && end <= PAGE_SIZE);
+
+                    let k = internal.key_at(i);
+                    if i > 0 {
+                        assert!(internal.key_at(i - 1) < k, "unsorted keys in internal {id}");
+                    }
+                    if let Some(lo) = min_bound {
+                        assert!(k >= lo, "internal {id} key < min_bound");
+                    }
+                    if let Some(hi) = max_bound {
+                        assert!(k < hi, "internal {id} key >= max_bound");
+                    }
+                }
+
+                Self::verify_node(
+                    arena,
+                    root_id,
+                    internal.leftmost_child(),
+                    depth + 1,
+                    min_bound,
+                    Some(internal.key_at(0)),
+                    leaf_depth,
+                    dfs_leaves,
+                    visited,
+                );
+
+                for i in 0..count {
+                    let hi = if i + 1 < count {
+                        Some(internal.key_at(i + 1))
+                    } else {
+                        max_bound
+                    };
+                    Self::verify_node(
+                        arena,
+                        root_id,
+                        internal.child_at(i),
+                        depth + 1,
+                        Some(internal.key_at(i)),
+                        hi,
+                        leaf_depth,
+                        dfs_leaves,
+                        visited,
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct BTreeScanIter<'a, K: ?Sized, R> {
     arena: &'a PageArena,
     curr_page: PageId,
@@ -1339,7 +1723,7 @@ where
     K: AsRef<[u8]> + ?Sized,
     R: RangeBounds<K>,
 {
-    type Item = (&'a [u8], &'a [u8]);
+    type Item = (&'a [u8], Cow<'a, [u8]>);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -1355,7 +1739,7 @@ where
             }
 
             let is_tombstone = leaf.read_slot(self.slot_idx).flags & LeafSlot::FLAG_TOMBSTONE != 0;
-            let (k, v) = leaf.into_entry(self.slot_idx);
+            let (k, v) = leaf.into_entry_ref(self.slot_idx);
             let in_bounds = match self.range.end_bound() {
                 Bound::Included(end) => k <= end.as_ref(),
                 Bound::Excluded(end) => k < end.as_ref(),
@@ -1373,47 +1757,385 @@ where
                 continue;
             }
 
-            return Some((k, v));
+            return Some((
+                k,
+                match v {
+                    LeafVal::Inline(slice) => Cow::Borrowed(slice),
+                    LeafVal::Overflow { head, total_len } => {
+                        Cow::Owned(self.arena.read_overflow_chain(head, total_len))
+                    }
+                },
+            ));
         }
     }
 }
 
-fn main() {
-    let mut tree = BTree::new();
-    let mut btmap: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
 
-    for i in 0usize..20_000 {
-        let key = i.to_be_bytes();
-        let value = i.to_be_bytes();
+    type Oracle = BTreeMap<Vec<u8>, Vec<u8>>;
 
-        tree.insert(&key, &value);
-        btmap.insert(key.to_vec(), value.to_vec());
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
     }
 
-    tree.insert(b"hello", b"world");
-    btmap.insert(b"hello".to_vec(), b"world".to_vec());
+    fn new_pair() -> (BTree, Oracle) {
+        (BTree::new(), BTreeMap::new())
+    }
 
-    for (key, expected) in &btmap {
-        let actual = tree.get(key);
+    fn assert_matches_oracle(tree: &BTree, btmap: &BTreeMap<Vec<u8>, Vec<u8>>) {
+        let mut actual_count = 0usize;
+        for ((ak, av), (ek, ev)) in tree.scan::<[u8], _>(..).zip(btmap.iter()) {
+            assert_eq!(ak, ek.as_slice(), "scan key mismatch");
+            assert_eq!(
+                av.as_ref(),
+                ev.as_slice(),
+                "scan val mismatch for key {:?}",
+                ek
+            );
+            actual_count += 1;
+        }
+        assert_eq!(actual_count, btmap.len(), "scan length mismatch");
+    }
 
+    fn populate_sequential(tree: &mut BTree, oracle: &mut Oracle) {
+        for i in 0usize..5_000 {
+            let key = i.to_be_bytes();
+            let val = if i % 10 == 0 {
+                vec![(i % 251) as u8; 300 + (i % 200)]
+            } else {
+                key.to_vec()
+            };
+            tree.insert(&key, &val);
+            oracle.insert(key.to_vec(), val);
+        }
+    }
+
+    fn run_chaos(tree: &mut BTree, oracle: &mut Oracle, rng: &mut XorShift, steps: usize) {
+        for step in 0..steps {
+            let key_num = rng.next_u64() % 3_000;
+            let key_len = 4 + (rng.next_u64() as usize % (MAX_KEY_SIZE - 3));
+            let mut key = vec![0u8; key_len];
+            key[..4].copy_from_slice(&(key_num as u32).to_be_bytes());
+            for b in &mut key[4..] {
+                *b = (rng.next_u64() & 0xFF) as u8;
+            }
+
+            let op = rng.next_u64() % 10;
+            if op < 5 {
+                let val_len = match rng.next_u64() % 5 {
+                    0 => 0,
+                    1 => (rng.next_u64() as usize) % (MAX_INLINE_VAL_SIZE + 1),
+                    2 => MAX_INLINE_VAL_SIZE + 1 + (rng.next_u64() as usize % 400),
+                    _ => 8 + (rng.next_u64() as usize % 24),
+                };
+                let fill = (rng.next_u64() & 0xFF) as u8;
+                let val = vec![fill; val_len];
+                tree.insert(&key, &val);
+                oracle.insert(key, val);
+            } else if op < 8 {
+                let d1 = tree.delete(&key);
+                let d2 = oracle.remove(&key).is_some();
+                assert_eq!(d1, d2, "delete mismatch at step {step}");
+            } else {
+                assert_eq!(
+                    tree.get(&key).as_deref(),
+                    oracle.get(&key).map(Vec::as_slice),
+                    "get mismatch at step {step}"
+                );
+            }
+
+            if step % 5_000 == 4_999 {
+                tree.verify_invariants();
+                assert_matches_oracle(tree, oracle);
+            }
+        }
+    }
+
+    fn exercise_max_key_transitions(tree: &mut BTree, oracle: &mut Oracle) {
+        let max_k = vec![b'z'; MAX_KEY_SIZE];
+        let v_empty = vec![];
+        let v_inline_mid = vec![1u8; 20];
+        let v_inline_max = vec![2u8; MAX_INLINE_VAL_SIZE];
+        let v_overflow_min = vec![3u8; MAX_INLINE_VAL_SIZE + 1];
+        let v_overflow_big = vec![4u8; 750];
+        let v_tiny = b"ok".to_vec();
+
+        for val in [
+            &v_empty,
+            &v_inline_mid,
+            &v_inline_max,
+            &v_overflow_min,
+            &v_tiny, // overflow -> <= 8B inline
+            &v_overflow_big,
+            &v_inline_mid, // overflow -> > 8B inline
+        ] {
+            tree.insert(&max_k, val);
+            oracle.insert(max_k.clone(), val.clone());
+            assert_eq!(tree.get(&max_k).as_deref(), Some(val.as_slice()));
+            tree.verify_invariants();
+        }
+        assert!(tree.delete(&max_k));
+        oracle.remove(&max_k);
+    }
+
+    #[test]
+    fn sequential_insert_and_get_matches_oracle() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        tree.insert(b"hello", b"world");
+        oracle.insert(b"hello".to_vec(), b"world".to_vec());
+
+        for (key, expected) in &oracle {
+            assert_eq!(
+                tree.get(key).as_deref(),
+                Some(expected.as_slice()),
+                "Mismatch for key: {:?}",
+                key
+            );
+        }
+        assert_eq!(tree.get(b"missing").as_deref(), None);
+        assert_eq!(tree.get(b"hello").as_deref(), Some(b"world".as_slice()));
+
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+    #[test]
+    fn scan_range_to_exclusive() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        let end = 233usize.to_be_bytes();
+        let got: Vec<_> = tree
+            .scan(..end)
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+        let expected: Vec<_> = oracle
+            .range(..end.to_vec())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn scan_range_inclusive() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        let r1 = 100usize.to_be_bytes();
+        let r2 = 250usize.to_be_bytes();
+        let got: Vec<_> = tree
+            .scan(r1..=r2)
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+        let expected: Vec<_> = oracle
+            .range(r1.to_vec()..=r2.to_vec())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn scan_range_full_and_from() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        let got_full: Vec<_> = tree
+            .scan::<[u8], _>(..)
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+        let expected_full: Vec<_> = oracle.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(got_full, expected_full);
+
+        let start = 4_900usize.to_be_bytes();
+        let got_from: Vec<_> = tree
+            .scan(start..)
+            .map(|(k, v)| (k.to_vec(), v.into_owned()))
+            .collect();
+        let expected_from: Vec<_> = oracle
+            .range(start.to_vec()..)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(got_from, expected_from);
+    }
+
+    #[test]
+    fn delete_existing_then_double_delete() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        tree.insert(b"hello", b"world");
+        oracle.insert(b"hello".to_vec(), b"world".to_vec());
+
+        assert!(tree.delete(b"hello"));
+        oracle.remove(&b"hello".to_vec());
+        assert!(!tree.delete(b"hello"), "double delete must return false");
+        assert_eq!(tree.get(b"hello").as_deref(), None);
+
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+    #[test]
+    fn max_key_value_transitions_on_single_entry_leaf() {
+        let (mut tree, mut oracle) = new_pair();
+        exercise_max_key_transitions(&mut tree, &mut oracle);
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+    #[test]
+    fn max_key_value_transitions_on_populated_tree() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+        exercise_max_key_transitions(&mut tree, &mut oracle);
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+    #[test]
+    fn resurrect_deleted_key_with_overflow_value() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+
+        let max_k = vec![b'z'; MAX_KEY_SIZE];
+        let v_overflow_big = vec![4u8; 750];
+
+        tree.insert(&max_k, b"seed");
+        assert!(tree.delete(&max_k));
+
+        tree.insert(&max_k, &v_overflow_big);
+        assert_eq!(tree.get(&max_k).as_deref(), Some(v_overflow_big.as_slice()));
+
+        assert!(tree.delete(&max_k));
+        assert_eq!(tree.get(&max_k).as_deref(), None);
+
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+
+    #[test]
+    fn chaos_mixed_ops_match_oracle() {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
+
+        run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
+
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+    }
+
+    #[test]
+    fn random_range_scans_match_oracle() {
+        let (mut tree, mut oracle) = new_pair();
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
+        run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
+
+        for _ in 0..500 {
+            let a = (rng.next_u64() as u32 % 3_200).to_be_bytes().to_vec();
+            let b = (rng.next_u64() as u32 % 3_200).to_be_bytes().to_vec();
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+
+            let got: Vec<_> = tree
+                .scan(a.clone()..b.clone())
+                .map(|(k, v)| (k.to_vec(), v.into_owned()))
+                .collect();
+            let expected: Vec<_> = oracle
+                .range(a..b)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert_eq!(got, expected);
+        }
+        tree.verify_invariants();
+    }
+
+
+    fn delete_everything_in_random_order() -> (BTree, Oracle, XorShift) {
+        let (mut tree, mut oracle) = new_pair();
+        populate_sequential(&mut tree, &mut oracle);
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
+        run_chaos(&mut tree, &mut oracle, &mut rng, 30_000);
+
+        let mut keys: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+        for i in (1..keys.len()).rev() {
+            let j = rng.next_u64() as usize % (i + 1);
+            keys.swap(i, j);
+        }
+        for k in &keys {
+            assert!(tree.delete(k));
+            oracle.remove(k);
+        }
+        (tree, oracle, rng)
+    }
+
+    #[test]
+    fn delete_everything_leaves_no_leaked_pages() {
+        let (tree, oracle, _) = delete_everything_in_random_order();
+
+        assert!(oracle.is_empty());
+        assert_eq!(tree.scan::<[u8], _>(..).count(), 0);
         assert_eq!(
-            actual,
-            Some(expected.as_slice()),
-            "Mismatch for key: {:?}",
-            key
+            tree.arena.live_pages(),
+            1,
+            "leaked pages after deleting everything!"
         );
+        tree.verify_invariants();
     }
 
-    assert_eq!(tree.get(b"missing"), None);
+    #[test]
+    fn reinsert_after_delete_all_recycles_freelist_pages() {
+        let (mut tree, mut oracle, _) = delete_everything_in_random_order();
 
-    assert_eq!(tree.get(b"hello"), Some(b"world".as_slice()));
-
-    for (k, v) in tree.scan(..233usize.to_be_bytes()) {
-        println!("Key: {:?} | Value: {:?}", k, v);
+        for i in 0usize..3_000 {
+            let key = i.to_be_bytes();
+            let val = if i % 4 == 0 {
+                vec![0xAB; 250]
+            } else {
+                key.to_vec()
+            };
+            tree.insert(&key, &val);
+            oracle.insert(key.to_vec(), val);
+        }
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
     }
 
-    assert_eq!(tree.delete(b"hello"), true);
-    assert_eq!(tree.get(b"hello"), None);
+    #[test]
+    fn extreme_entry_sizes_always_split_cleanly() {
+        let (mut tree, mut oracle) = new_pair();
+        let mut rng = XorShift::new(42);
+        let klens = [4, MAX_KEY_SIZE / 2, MAX_KEY_SIZE];
+        let vlens = [0, OVERFLOW_STUB_SIZE, MAX_INLINE_VAL_SIZE];
 
-    println!("All BTree tests passed!");
+        for _ in 0..5_000 {
+            let klen = klens[rng.next_u64() as usize % klens.len()];
+            let vlen = vlens[rng.next_u64() as usize % vlens.len()];
+            let mut key = vec![0u8; klen];
+            key[..4].copy_from_slice(&(rng.next_u64() as u32 % 2_000).to_be_bytes());
+            for b in &mut key[4..] {
+                *b = rng.next_u64() as u8;
+            }
+            let val = vec![rng.next_u64() as u8; vlen];
+            tree.insert(&key, &val);
+            oracle.insert(key, val);
+        }
+        tree.verify_invariants();
+        assert_matches_oracle(&tree, &oracle);
+    }
 }
+
+fn main() {}
