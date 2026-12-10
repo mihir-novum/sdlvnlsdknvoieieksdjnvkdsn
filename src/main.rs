@@ -2586,6 +2586,73 @@ mod tests {
             assert_eq!(tree.arena.live_pages(), 1, "leak with seed {seed}");
         }
     }
+
+    #[test]
+    #[ignore]
+    fn bench_point_lookups() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const LOOKUPS: usize = 2_000_000;
+
+        let mut tree = BTree::new();
+        let mut keys: Vec<[u8; 8]> = Vec::with_capacity(N);
+        for i in 0..N {
+            let k = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+            tree.insert(&k, &k);
+            keys.push(k);
+        }
+
+        let mut rng = XorShift::new(0x1234_5678_9ABC_DEF1);
+        let order: Vec<usize> = (0..LOOKUPS).map(|_| rng.next_u64() as usize % N).collect();
+
+        // warm-up
+        for &i in order.iter().take(100_000) {
+            black_box(tree.get(black_box(&keys[i])));
+        }
+
+        let t = Instant::now();
+        for &i in &order {
+            black_box(tree.get(black_box(&keys[i])));
+        }
+        let elapsed = t.elapsed();
+        println!(
+            "point lookups: {:.1} ns/lookup ({} keys, {} pages)",
+            elapsed.as_nanos() as f64 / LOOKUPS as f64,
+            N,
+            tree.arena.live_pages()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_full_scan() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        let mut tree = BTree::new();
+        for i in 0..N {
+            let k = (i as u64).to_be_bytes();
+            tree.insert(&k, &k);
+        }
+
+        let t = Instant::now();
+        let mut total = 0usize;
+        for _ in 0..20 {
+            total += tree
+                .scan::<[u8], _>(..)
+                .map(|(k, v)| black_box(k.len() + v.len()))
+                .sum::<usize>();
+        }
+        let elapsed = t.elapsed();
+        println!(
+            "full scan: {:.1} ns/entry (checksum {})",
+            elapsed.as_nanos() as f64 / (20 * N) as f64,
+            total
+        );
+    }
 }
 
 fn main() {}
