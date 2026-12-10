@@ -1,4 +1,5 @@
 mod pod;
+mod disk;
 
 use crate::pod::{
     Pod, pod_from_bytes, pod_from_bytes_mut, pod_slice_from_bytes, pod_slice_from_bytes_mut,
@@ -19,6 +20,7 @@ const OVERFLOW_CHUNK_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const OVERFLOW_STUB_SIZE: usize = 8;
 const MAX_KEY_SIZE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 4;
 const MAX_INLINE_VAL_SIZE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 2 - SLOT_SIZE - MAX_KEY_SIZE;
+const META_PAGE_ID: PageId = 0;
 
 const _: () = assert!(
     SLOT_SIZE + MAX_KEY_SIZE + MAX_INLINE_VAL_SIZE <= (PAGE_SIZE - PAGE_HEADER_SIZE) / 2,
@@ -1083,6 +1085,18 @@ impl<P: Deref<Target = RawPage<CAP>>, const CAP: usize> Page<P, CAP> {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+struct MetaPage {
+    magic: [u8; 4],    // *b"BTDB"
+    version: u32,      // 1
+    page_size: u32,    // PAGE_SIZE as u32 (guards against opening with wrong PAGE_SIZE!)
+    root_page: PageId, // starts at 1
+    page_count: u32,   // starts at 2 (Page 0 = Meta, Page 1 = initial root Leaf)
+    free_head: PageId, // head of persistent freelist (NULL_PAGE_ID if empty)
+}
+
+unsafe impl Pod for MetaPage {}
 unsafe impl Pod for PageHeader {}
 unsafe impl Pod for LeafSlot {}
 unsafe impl Pod for InternalSlot {}
@@ -1093,6 +1107,8 @@ const _: () = assert!(size_of::<InternalSlot>() == 12);
 const _: () = assert!(align_of::<RawPage>() >= align_of::<PageHeader>());
 const _: () = assert!(PAGE_HEADER_SIZE % align_of::<LeafSlot>() == 0);
 const _: () = assert!(PAGE_HEADER_SIZE % align_of::<InternalSlot>() == 0);
+const _: () = assert!(size_of::<MetaPage>() == 24);
+
 
 struct StackKey {
     buf: [u8; PAGE_SIZE],
