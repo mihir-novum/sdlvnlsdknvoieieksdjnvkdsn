@@ -2,6 +2,7 @@ mod database;
 mod disk;
 mod pod;
 mod pool;
+mod atomics;
 
 use crate::database::Database;
 use crate::pod::{
@@ -2155,6 +2156,7 @@ mod tests {
     use std::ops::{Deref, DerefMut};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use crate::atomics::LatchFrame;
 
     type Oracle = BTreeMap<Vec<u8>, Vec<u8>>;
     type Entry = (Vec<u8>, Vec<u8>);
@@ -3109,6 +3111,62 @@ mod tests {
         for i in 0..1_000usize {
             let k = i.to_be_bytes();
             assert_eq!(h2.get(&k).as_deref(), Some(k.as_slice()));
+        }
+    }
+
+    #[test]
+    fn latch_frame_no_torn_reads_under_contention() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let frame = Arc::new(LatchFrame::new());
+        {
+            // Seed initial consistent pattern
+            let mut g = frame.lock_write();
+            g.0.fill(0);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        // 4 writer threads writing monotonically increasing full-page patterns
+        for w_id in 0..4u64 {
+            let frame = Arc::clone(&frame);
+            handles.push(std::thread::spawn(move || {
+                for step in 1..15_000u64 {
+                    let mut g = frame.lock_write();
+                    let stamp = (w_id << 48) | step;
+                    for chunk in g.0.chunks_exact_mut(8) {
+                        chunk.copy_from_slice(&stamp.to_ne_bytes());
+                    }
+                }
+            }));
+        }
+
+        // 8 optimistic reader threads verifying every 8-byte word on the page matches!
+        for _ in 0..8 {
+            let frame = Arc::clone(&frame);
+            let stop = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let mut buf = RawPage::new();
+                while !stop.load(AtomicOrdering::Relaxed) {
+                    frame.read_optimistic(&mut buf);
+                    let first = u64::from_ne_bytes(buf.0[0..8].try_into().unwrap());
+                    for chunk in buf.0.chunks_exact(8) {
+                        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+                        assert_eq!(word, first, "TORN READ DETECTED!");
+                    }
+                }
+            }));
+        }
+
+        // Wait for all 4 writers to finish, then stop readers
+        for h in handles.drain(..4) {
+            h.join().unwrap();
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
         }
     }
 }
